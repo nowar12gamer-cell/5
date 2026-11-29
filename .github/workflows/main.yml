@@ -1,23 +1,121 @@
-name: Windows-Remote
+name: Windows-Remote-GPU
 on:
   workflow_dispatch:
+    inputs:
+      create_user:
+        description: "Create a separate RDP admin user (Abdullah)?"
+        type: boolean
+        default: false
+      apply_look:
+        description: "Apply custom wallpaper / dark theme to the current user?"
+        type: boolean
+        default: false
+      install_apps:
+        description: "Install Roblox Studio, ChatGPT, Claude (if missing)?"
+        type: boolean
+        default: false
+      install_sunshine:
+        description: "Install Sunshine (HDR + high FPS streaming)?"
+        type: boolean
+        default: true
 
 env:
   RDP_USER: Abdullah
-  RDP_PASSWORD: ${{ secrets.RDP_PASSWORD || 'Oreoto52#cat!' }}
+  RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
 
 jobs:
   rdp:
-    runs-on: windows-latest
+    runs-on: [self-hosted, windows, gpu]
     timeout-minutes: 350
     steps:
-      - name: Enable RDP and create user Abdullah
+      - name: Show PC specs
+        shell: pwsh
+        run: |
+          $os   = Get-CimInstance Win32_OperatingSystem
+          $cpu  = Get-CimInstance Win32_Processor
+          $ram  = Get-CimInstance Win32_PhysicalMemory
+          $gpu  = Get-CimInstance Win32_VideoController
+          $bd   = Get-CimInstance Win32_BaseBoard
+          $disk = Get-CimInstance Win32_DiskDrive
+
+          Write-Host "=== OS ==="
+          "{0} (Build {1})" -f $os.Caption, $os.BuildNumber
+          "PC name: $env:COMPUTERNAME"
+
+          Write-Host "`n=== CPU ==="
+          "{0} | {1} cores | {2} threads" -f $cpu.Name.Trim(), $cpu.NumberOfCores, $cpu.NumberOfLogicalProcessors
+
+          Write-Host "`n=== RAM ==="
+          "Total: {0} GB" -f [math]::Round(($ram | Measure-Object Capacity -Sum).Sum / 1GB)
+          $ram | ForEach-Object { "{0} GB @ {1} MHz" -f ($_.Capacity / 1GB), $_.Speed }
+
+          Write-Host "`n=== GPU ==="
+          $gpu | ForEach-Object { "{0} | Driver {1}" -f $_.Name, $_.DriverVersion }
+          if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {
+            Write-Host "`n--- NVIDIA details (real VRAM) ---"
+            nvidia-smi --query-gpu=name,memory.total,driver_version,temperature.gpu,power.limit --format=csv
+          } else {
+            Write-Error "nvidia-smi not found. Install the latest NVIDIA driver (570+ for RTX 50 series)."
+            exit 1
+          }
+
+          Write-Host "`n=== Motherboard ==="
+          "{0} {1}" -f $bd.Manufacturer, $bd.Product
+
+          Write-Host "`n=== Storage ==="
+          $disk | ForEach-Object { "{0} | {1} GB" -f $_.Model, [math]::Round($_.Size / 1GB) }
+
+      - name: Open Settings > About
+        continue-on-error: true
+        shell: pwsh
+        run: Start-Process "ms-settings:about"
+
+      - name: Enable RDP, real GPU, 60 FPS and hardware encoding
         shell: pwsh
         run: |
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0 -Force
-          netsh advfirewall firewall add rule name="RDP-Tailscale" dir=in action=allow protocol=TCP localport=3389
+          Enable-NetFirewallRule -DisplayGroup "Remote Desktop" -ErrorAction SilentlyContinue
+
+          # Use the real GPU in RDP sessions + hardware H.264 encoding
+          $pol = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
+          New-Item -Path $pol -Force | Out-Null
+          Set-ItemProperty -Path $pol -Name 'bEnumerateHWBeforeSW' -Value 1 -Type DWord
+          Set-ItemProperty -Path $pol -Name 'fEnableVirtualizedGraphics' -Value 1 -Type DWord
+          Set-ItemProperty -Path $pol -Name 'AVCHardwareEncodePreferred' -Value 1 -Type DWord
+          Set-ItemProperty -Path $pol -Name 'AVC444ModePreferred' -Value 1 -Type DWord
+
+          # Raise RDP from 30 to 60 FPS (15 ms frame interval)
+          $win = 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations'
+          Set-ItemProperty -Path $win -Name 'DWMFRAMEINTERVAL' -Value 15 -Type DWord
+
           Restart-Service -Name TermService -Force
 
+      - name: Install Sunshine (HDR + high FPS)
+        if: ${{ inputs.install_sunshine }}
+        shell: pwsh
+        run: |
+          winget list --id LizardByte.Sunshine --exact --accept-source-agreements | Out-Null
+          if ($LASTEXITCODE -ne 0) {
+            winget install --id LizardByte.Sunshine --exact --silent --accept-package-agreements --accept-source-agreements
+          } else {
+            Write-Host "Sunshine already installed."
+          }
+          Start-Service -Name SunshineService -ErrorAction SilentlyContinue
+          # Moonlight ports, allowed only from the Tailscale network
+          New-NetFirewallRule -DisplayName "Sunshine-Tailscale" -Direction Inbound -Action Allow `
+            -Protocol TCP -LocalPort 47984,47989,47990,48010 -RemoteAddress 100.64.0.0/10 -ErrorAction SilentlyContinue | Out-Null
+          New-NetFirewallRule -DisplayName "Sunshine-Tailscale-UDP" -Direction Inbound -Action Allow `
+            -Protocol UDP -LocalPort 47998-48000,48002,48010 -RemoteAddress 100.64.0.0/10 -ErrorAction SilentlyContinue | Out-Null
+          Write-Host "Sunshine ready. First time only: open https://localhost:47990 on the PC and set a username/password."
+
+      - name: Create RDP user (optional)
+        if: ${{ inputs.create_user }}
+        shell: pwsh
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:RDP_PASSWORD)) {
+            Write-Error "RDP_PASSWORD secret is missing."
+            exit 1
+          }
           $securePass = ConvertTo-SecureString $env:RDP_PASSWORD -AsPlainText -Force
           $existingUser = Get-LocalUser -Name $env:RDP_USER -ErrorAction SilentlyContinue
           if (-not $existingUser) {
@@ -25,310 +123,80 @@ jobs:
           } else {
             Set-LocalUser -Name $env:RDP_USER -Password $securePass
           }
-          Add-LocalGroupMember -Group "Administrators" -Member $env:RDP_USER -ErrorAction SilentlyContinue
           Add-LocalGroupMember -Group "Remote Desktop Users" -Member $env:RDP_USER -ErrorAction SilentlyContinue
 
-      - name: Customize look (premium UI, animated rainbow wallpaper, cursors, icons)
+      - name: Customize look (optional)
+        if: ${{ inputs.apply_look }}
         shell: pwsh
         run: |
           Add-Type -AssemblyName System.Drawing
-
-          $w = 1920
-          $h = 1080
+          $w = 1920; $h = 1080
           $wall = Join-Path $env:PUBLIC 'wall.jpg'
           $text = 'Abdullah, Roblox programmer'
-          $subText = 'LUAU  •  ROBLOX STUDIO  •  AI WORKSPACE'
+          $subText = 'LUAU  •  ROBLOX STUDIO  •  RTX 5090'
+
+          $bmp = [System.Drawing.Bitmap]::new($w, $h)
+          $g = [System.Drawing.Graphics]::FromImage($bmp)
+          $g.SmoothingMode = 'HighQuality'
+          $g.TextRenderingHint = 'AntiAliasGridFit'
+
+          $rect = [System.Drawing.Rectangle]::new(0, 0, $w, $h)
+          $bg = [System.Drawing.Drawing2D.LinearGradientBrush]::new(
+            $rect,
+            [System.Drawing.Color]::FromArgb(10, 6, 24),
+            [System.Drawing.Color]::FromArgb(36, 14, 72),
+            35.0)
+          $g.FillRectangle($bg, $rect)
+
+          $sf = [System.Drawing.StringFormat]::new()
+          $sf.Alignment = 'Center'; $sf.LineAlignment = 'Center'
+          $font = [System.Drawing.Font]::new('Segoe UI', 76, [System.Drawing.FontStyle]::Bold)
+          $white = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::White)
+          $g.DrawString($text, $font, $white, [System.Drawing.RectangleF]::new(240, 385, 1440, 180), $sf)
+          $subFont = [System.Drawing.Font]::new('Segoe UI Semibold', 22, [System.Drawing.FontStyle]::Bold)
+          $subBrush = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(215, 210, 220, 255))
+          $g.DrawString($subText, $subFont, $subBrush, [System.Drawing.RectangleF]::new(240, 565, 1440, 75), $sf)
+
+          $bmp.Save($wall, [System.Drawing.Imaging.ImageFormat]::Jpeg)
+          $g.Dispose(); $bmp.Dispose()
 
           $sig = '[DllImport("user32.dll", CharSet=CharSet.Auto)] public static extern int SystemParametersInfo(int a, int b, string c, int d);'
           $native = Add-Type -MemberDefinition $sig -Name Native -Namespace Win32 -PassThru
 
-          function Add-RoundedRectPath {
-            param([System.Drawing.RectangleF]$Rect, [float]$Radius)
-            $path = [System.Drawing.Drawing2D.GraphicsPath]::new()
-            $d = $Radius * 2
-            $path.AddArc($Rect.X, $Rect.Y, $d, $d, 180, 90)
-            $path.AddArc($Rect.Right - $d, $Rect.Y, $d, $d, 270, 90)
-            $path.AddArc($Rect.Right - $d, $Rect.Bottom - $d, $d, $d, 0, 90)
-            $path.AddArc($Rect.X, $Rect.Bottom - $d, $d, $d, 90, 90)
-            $path.CloseFigure()
-            return $path
-          }
-
-          function Save-PremiumWallpaper {
-            param([float]$Shift)
-
-            $bmp = [System.Drawing.Bitmap]::new($w, $h)
-            $g = [System.Drawing.Graphics]::FromImage($bmp)
-            $g.SmoothingMode = 'HighQuality'
-            $g.TextRenderingHint = 'AntiAliasGridFit'
-
-            $rect = [System.Drawing.Rectangle]::new(0, 0, $w, $h)
-            $c1 = [System.Drawing.Color]::FromArgb(10, 6, 24)
-            $c2 = [System.Drawing.Color]::FromArgb(36, 14, 72)
-            $bgBrush = [System.Drawing.Drawing2D.LinearGradientBrush]::new($rect, $c1, $c2, 35.0)
-            $g.FillRectangle($bgBrush, $rect)
-
-            $glowPath1 = [System.Drawing.Drawing2D.GraphicsPath]::new()
-            $glowPath1.AddEllipse(-200, -150, 900, 900)
-            $pgb1 = [System.Drawing.Drawing2D.PathGradientBrush]::new($glowPath1)
-            $pgb1.CenterColor = [System.Drawing.Color]::FromArgb(85, 130, 50, 255)
-            $pgb1.SurroundColors = [System.Drawing.Color[]]@([System.Drawing.Color]::Transparent)
-            $g.FillPath($pgb1, $glowPath1)
-
-            $glowPath2 = [System.Drawing.Drawing2D.GraphicsPath]::new()
-            $glowPath2.AddEllipse($w - 750, $h - 650, 950, 950)
-            $pgb2 = [System.Drawing.Drawing2D.PathGradientBrush]::new($glowPath2)
-            $pgb2.CenterColor = [System.Drawing.Color]::FromArgb(75, 0, 190, 255)
-            $pgb2.SurroundColors = [System.Drawing.Color[]]@([System.Drawing.Color]::Transparent)
-            $g.FillPath($pgb2, $glowPath2)
-
-            $gridPen = [System.Drawing.Pen]::new([System.Drawing.Color]::FromArgb(16, 255, 255, 255), 1)
-            for ($gx = 0; $gx -lt $w; $gx += 60) { $g.DrawLine($gridPen, $gx, 0, $gx, $h) }
-            for ($gy = 0; $gy -lt $h; $gy += 60) { $g.DrawLine($gridPen, 0, $gy, $w, $gy) }
-
-            $cardRect = [System.Drawing.RectangleF]::new(240, 355, 1440, 340)
-            $cardPath = Add-RoundedRectPath -Rect $cardRect -Radius 34
-            $cardFill = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(135, 16, 12, 34))
-            $g.FillPath($cardFill, $cardPath)
-
-            $borderBrush = [System.Drawing.Drawing2D.LinearGradientBrush]::new(
-              [System.Drawing.PointF]::new($cardRect.Left, $cardRect.Top),
-              [System.Drawing.PointF]::new($cardRect.Right, $cardRect.Bottom),
-              [System.Drawing.Color]::Cyan,
-              [System.Drawing.Color]::Magenta
-            )
-            $baseColors = [System.Drawing.Color[]]@(
-              [System.Drawing.Color]::FromArgb(255, 255, 55, 85),
-              [System.Drawing.Color]::FromArgb(255, 255, 155, 20),
-              [System.Drawing.Color]::FromArgb(255, 255, 235, 40),
-              [System.Drawing.Color]::FromArgb(255, 50, 235, 130),
-              [System.Drawing.Color]::FromArgb(255, 40, 195, 255),
-              [System.Drawing.Color]::FromArgb(255, 135, 95, 255),
-              [System.Drawing.Color]::FromArgb(255, 240, 80, 255)
-            )
-            $basePos = [single[]]@(0.0, 0.17, 0.34, 0.51, 0.68, 0.85, 1.0)
-            $pairs = for ($k = 0; $k -lt 7; $k++) {
-              $val = ($basePos[$k] + $Shift) % 1.0
-              if ($val -lt 0) { $val += 1.0 }
-              [PSCustomObject]@{ Pos = [single]$val; Col = $baseColors[$k] }
-            }
-            $sorted = $pairs | Sort-Object Pos
-            $blend = [System.Drawing.Drawing2D.ColorBlend]::new(9)
-            $cols = New-Object 'System.Drawing.Color[]' 9
-            $poss = New-Object 'single[]' 9
-            $cols[0] = ($sorted[-1]).Col; $poss[0] = [single]0.0
-            for ($k = 0; $k -lt 7; $k++) {
-              $cols[$k + 1] = $sorted[$k].Col
-              $poss[$k + 1] = [single][Math]::Min([Math]::Max($sorted[$k].Pos, 0.001), 0.999)
-            }
-            $cols[8] = ($sorted[0]).Col; $poss[8] = [single]1.0
-            $blend.Colors = $cols
-            $blend.Positions = $poss
-            $borderBrush.InterpolationColors = $blend
-
-            $borderPen = [System.Drawing.Pen]::new($borderBrush, 3.5)
-            $g.DrawPath($borderPen, $cardPath)
-
-            $font = [System.Drawing.Font]::new('Segoe UI', 76, ([System.Drawing.FontStyle]::Bold))
-            $sf = [System.Drawing.StringFormat]::new()
-            $sf.Alignment = 'Center'
-            $sf.LineAlignment = 'Center'
-            $titleBox = [System.Drawing.RectangleF]::new(240, 385, 1440, 180)
-            $shadowBox = [System.Drawing.RectangleF]::new(240, 391, 1440, 180)
-            $shadowBrush = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(180, 5, 2, 15))
-
-            $g.DrawString($text, $font, $shadowBrush, $shadowBox, $sf)
-            $g.DrawString($text, $font, $borderBrush, $titleBox, $sf)
-
-            $subFont = [System.Drawing.Font]::new('Segoe UI Semibold', 22, ([System.Drawing.FontStyle]::Bold))
-            $subBrush = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(215, 210, 220, 255))
-            $subBox = [System.Drawing.RectangleF]::new(240, 565, 1440, 75)
-            $g.DrawString($subText, $subFont, $subBrush, $subBox, $sf)
-
-            $bmp.Save($wall, [System.Drawing.Imaging.ImageFormat]::Jpeg)
-
-            $subBrush.Dispose(); $subFont.Dispose(); $shadowBrush.Dispose(); $font.Dispose()
-            $borderPen.Dispose(); $borderBrush.Dispose(); $cardFill.Dispose(); $cardPath.Dispose()
-            $gridPen.Dispose(); $pgb2.Dispose(); $glowPath2.Dispose(); $pgb1.Dispose(); $glowPath1.Dispose()
-            $bgBrush.Dispose(); $g.Dispose(); $bmp.Dispose()
-          }
-
-          Save-PremiumWallpaper -Shift 0.0
-
-          function Convert-PngToCur {
-            param([byte[]]$PngBytes, [string]$OutPath, [int]$Size, [uint16]$HotspotX, [uint16]$HotspotY)
-            $fs = [System.IO.File]::Open($OutPath, [System.IO.FileMode]::Create)
-            $bw = [System.IO.BinaryWriter]::new($fs)
-            $bw.Write([uint16]0); $bw.Write([uint16]2); $bw.Write([uint16]1)
-            $bw.Write([byte]($Size -band 0xFF)); $bw.Write([byte]($Size -band 0xFF))
-            $bw.Write([byte]0); $bw.Write([byte]0)
-            $bw.Write($HotspotX); $bw.Write($HotspotY)
-            $bw.Write([uint32]$PngBytes.Length); $bw.Write([uint32]22)
-            $bw.Write($PngBytes)
-            $bw.Close(); $fs.Close()
-          }
-
-          # ---- Kokushibo Katana Primary Cursor (.cur) ----
-          $katanaB64 = 'iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAAANSURBVFhhe7XBCQAAAMQwsP+N3q2EAgAAwK8B8XQB+X0+XQAAAABJRU5ErkJggg=='
-          $katanaPng = Join-Path $env:TEMP 'kokushibo_raw.png'
-          [System.IO.File]::WriteAllBytes($katanaPng, [System.Convert]::FromBase64String($katanaB64))
-
-          $curSize = 64
-          $srcImg = [System.Drawing.Image]::FromFile($katanaPng)
-          $kbmp = [System.Drawing.Bitmap]::new($curSize, $curSize, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
-          $kg = [System.Drawing.Graphics]::FromImage($kbmp)
-          $kg.SmoothingMode = 'HighQuality'
-          $kg.InterpolationMode = 'HighQualityBicubic'
-          $kg.Clear([System.Drawing.Color]::Transparent)
-          $kg.DrawImage($srcImg, 0, 0, $curSize, $curSize)
-          $kg.Dispose(); $srcImg.Dispose()
-
-          for ($y = 0; $y -lt $curSize; $y++) {
-            for ($x = 0; $x -lt $curSize; $x++) {
-              $px = $kbmp.GetPixel($x, $y)
-              if ($px.R -lt 16 -and $px.G -lt 16 -and $px.B -lt 18) {
-                $kbmp.SetPixel($x, $y, [System.Drawing.Color]::FromArgb(0, 0, 0, 0))
-              }
-            }
-          }
-
-          $kms = [System.IO.MemoryStream]::new()
-          $kbmp.Save($kms, [System.Drawing.Imaging.ImageFormat]::Png)
-          $katanaCurBytes = $kms.ToArray()
-          $kms.Dispose(); $kbmp.Dispose()
-
-          $katanaCurPath = Join-Path $env:PUBLIC 'kokushibo_arrow.cur'
-          Convert-PngToCur -PngBytes $katanaCurBytes -OutPath $katanaCurPath -Size $curSize -HotspotX 6 -HotspotY 6
-
-          # ---- Yellow-Halo Cursor (.cur) ----
-          $size = 64
-          $cbmp = [System.Drawing.Bitmap]::new($size, $size, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
-          $cg = [System.Drawing.Graphics]::FromImage($cbmp)
-          $cg.SmoothingMode = 'AntiAlias'
-          $cg.Clear([System.Drawing.Color]::Transparent)
-
-          $haloFill = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(115, 255, 225, 0))
-          $haloPen  = [System.Drawing.Pen]::new([System.Drawing.Color]::FromArgb(230, 255, 200, 0), 3)
-          $cg.FillEllipse($haloFill, 4, 4, 44, 44)
-          $cg.DrawEllipse($haloPen, 4, 4, 44, 44)
-
-          $pts = [System.Drawing.Point[]]@(
-            ([System.Drawing.Point]::new(26, 26)),
-            ([System.Drawing.Point]::new(26, 56)),
-            ([System.Drawing.Point]::new(34, 48)),
-            ([System.Drawing.Point]::new(40, 60)),
-            ([System.Drawing.Point]::new(45, 57)),
-            ([System.Drawing.Point]::new(39, 45)),
-            ([System.Drawing.Point]::new(49, 45))
-          )
-          $arrowBrush = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::Black)
-          $arrowPen   = [System.Drawing.Pen]::new([System.Drawing.Color]::White, 2)
-          $cg.FillPolygon($arrowBrush, $pts)
-          $cg.DrawPolygon($arrowPen, $pts)
-          $cg.Dispose()
-
-          $ms = [System.IO.MemoryStream]::new()
-          $cbmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
-          $pngBytes = $ms.ToArray()
-          $ms.Dispose(); $cbmp.Dispose()
-
-          $curPath = Join-Path $env:PUBLIC 'yellow_halo.cur'
-          Convert-PngToCur -PngBytes $pngBytes -OutPath $curPath -Size $size -HotspotX 26 -HotspotY 26
-
-          reg load HKU\DefaultUser "C:\Users\Default\NTUSER.DAT" | Out-Null
-
-          $targets = @('HKCU:', 'Registry::HKEY_USERS\DefaultUser')
-          foreach ($root in $targets) {
-            $desk = "$root\Control Panel\Desktop"
-            New-Item -Path $desk -Force | Out-Null
-            Set-ItemProperty -Path $desk -Name Wallpaper -Value $wall
-            Set-ItemProperty -Path $desk -Name WallpaperStyle -Value '10'
-            Set-ItemProperty -Path $desk -Name TileWallpaper -Value '0'
-
-            $theme = "$root\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
-            New-Item -Path $theme -Force | Out-Null
-            Set-ItemProperty -Path $theme -Name AppsUseLightTheme -Value 0 -Type DWord
-            Set-ItemProperty -Path $theme -Name SystemUsesLightTheme -Value 0 -Type DWord
-            Set-ItemProperty -Path $theme -Name EnableTransparency -Value 1 -Type DWord
-            Set-ItemProperty -Path $theme -Name ColorPrevalence -Value 1 -Type DWord
-
-            $dwm = "$root\Software\Microsoft\Windows\DWM"
-            New-Item -Path $dwm -Force | Out-Null
-            Set-ItemProperty -Path $dwm -Name AccentColor -Value 0xffb4286e -Type DWord
-            Set-ItemProperty -Path $dwm -Name ColorPrevalence -Value 1 -Type DWord
-
-            $search = "$root\Software\Microsoft\Windows\CurrentVersion\Search"
-            New-Item -Path $search -Force | Out-Null
-            Set-ItemProperty -Path $search -Name SearchboxTaskbarMode -Value 1 -Type DWord
-
-            $cursorsKey = "$root\Control Panel\Cursors"
-            New-Item -Path $cursorsKey -Force | Out-Null
-            Set-ItemProperty -Path $cursorsKey -Name 'Arrow'       -Value $katanaCurPath
-            Set-ItemProperty -Path $cursorsKey -Name 'Hand'        -Value $curPath
-            Set-ItemProperty -Path $cursorsKey -Name 'AppStarting' -Value $curPath
-            Set-ItemProperty -Path $cursorsKey -Name 'UpArrow'     -Value $curPath
-
-            $hide = "$root\Software\Microsoft\Windows\CurrentVersion\Explorer\HideDesktopIcons\NewStartPanel"
-            New-Item -Path $hide -Force | Out-Null
-            $ids = '{20D04FE0-3AEA-1069-A2D8-08002B30309D}', '{645FF040-5081-101B-9F08-00AA002F954E}', '{59031a47-3f72-44a7-89c5-5595fe6b30ee}', '{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}', '{5399E694-6CE5-4D6D-8DFE-79F4C8FFEB2C}'
-            foreach ($id in $ids) {
-              Set-ItemProperty -Path $hide -Name $id -Value 0 -Type DWord
-            }
-            $bag = "$root\Software\Microsoft\Windows\Shell\Bags\1\Desktop"
-            New-Item -Path $bag -Force | Out-Null
-            Set-ItemProperty -Path $bag -Name IconSize -Value 48 -Type DWord
-          }
-
-          [GC]::Collect()
-          reg unload HKU\DefaultUser | Out-Null
+          $desk = 'HKCU:\Control Panel\Desktop'
+          Set-ItemProperty -Path $desk -Name Wallpaper -Value $wall
+          Set-ItemProperty -Path $desk -Name WallpaperStyle -Value '10'
+          Set-ItemProperty -Path $desk -Name TileWallpaper -Value '0'
+          $theme = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
+          New-Item -Path $theme -Force | Out-Null
+          Set-ItemProperty -Path $theme -Name AppsUseLightTheme -Value 0 -Type DWord
+          Set-ItemProperty -Path $theme -Name SystemUsesLightTheme -Value 0 -Type DWord
 
           $native::SystemParametersInfo(20, 0, $wall, 3) | Out-Null
-          $native::SystemParametersInfo(0x0057, 0, $null, 3) | Out-Null
 
-          Write-Host "Premium UI customization applied."
-
-      - name: Install Roblox Studio, ChatGPT & Claude AI
+      - name: Install apps (optional)
+        if: ${{ inputs.install_apps }}
         shell: pwsh
         run: |
           winget source update --disable-interactivity | Out-Null
-
-          $studioInstalled = $false
-          winget install --id Roblox.RobloxStudio --exact --silent --accept-package-agreements --accept-source-agreements
-          if ($LASTEXITCODE -eq 0) { $studioInstalled = $true }
-          if (-not $studioInstalled) {
-            $studioInstaller = "$env:TEMP\RobloxStudioInstaller.exe"
-            Invoke-WebRequest -Uri "https://setup.rbxcdn.com/RobloxStudioInstaller.exe" -OutFile $studioInstaller -UseBasicParsing
-            Start-Process -FilePath $studioInstaller -ArgumentList "/silent" -Wait
+          foreach ($id in 'Roblox.RobloxStudio', 'OpenAI.ChatGPT', 'Anthropic.Claude') {
+            winget list --id $id --exact --accept-source-agreements | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+              winget install --id $id --exact --silent --accept-package-agreements --accept-source-agreements
+            } else {
+              Write-Host "$id already installed."
+            }
           }
 
-          winget install --id OpenAI.ChatGPT --exact --silent --accept-package-agreements --accept-source-agreements
-          winget install --id Anthropic.Claude --exact --silent --accept-package-agreements --accept-source-agreements
-
-          $wsh = New-Object -ComObject WScript.Shell
-          $pubDesk = [Environment]::GetFolderPath('CommonDesktopDirectory')
-
-          $chatgptExe = Get-ChildItem -Path "$env:ProgramFiles\WindowsApps", "$env:LOCALAPPDATA\Programs" -Filter "ChatGPT.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-          if ($chatgptExe) {
-            $sc1 = $wsh.CreateShortcut((Join-Path $pubDesk "ChatGPT.lnk"))
-            $sc1.TargetPath = $chatgptExe.FullName
-            $sc1.Save()
-          }
-
-          $claudeExe = Get-ChildItem -Path "$env:LOCALAPPDATA\AnthropicClaude", "$env:LOCALAPPDATA\Programs", "$env:ProgramFiles" -Filter "claude.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-          if ($claudeExe) {
-            $sc2 = $wsh.CreateShortcut((Join-Path $pubDesk "Claude AI.lnk"))
-            $sc2.TargetPath = $claudeExe.FullName
-            $sc2.Save()
-          }
-
-          Write-Host "Roblox Studio, ChatGPT, and Claude AI installed."
-
-      - name: Install Tailscale
+      - name: Install Tailscale (if missing)
         shell: pwsh
         run: |
-          $installer = "$env:TEMP\tailscale.msi"
-          Invoke-WebRequest -Uri "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi" -OutFile $installer
-          Start-Process msiexec.exe -ArgumentList "/i", "`"$installer`"", "/quiet", "/norestart" -Wait
+          $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
+          if (-not (Test-Path $ts)) {
+            $installer = "$env:TEMP\tailscale.msi"
+            Invoke-WebRequest -Uri "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi" -OutFile $installer
+            Start-Process msiexec.exe -ArgumentList "/i", "`"$installer`"", "/quiet", "/norestart" -Wait
+          }
           Start-Service -Name Tailscale -ErrorAction SilentlyContinue
           Start-Sleep -Seconds 5
 
@@ -337,13 +205,16 @@ jobs:
         env:
           TS_AUTHKEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
         run: |
-          if ([string]::IsNullOrWhiteSpace($env:TS_AUTHKEY)) {
-            Write-Error "TAILSCALE_AUTH_KEY secret is missing."
-            exit 1
-          }
           $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
-          & $ts up --authkey="$env:TS_AUTHKEY" --hostname="gh-win-$env:GITHUB_RUN_ID" --unattended
-          if ($LASTEXITCODE -ne 0) { Write-Error "tailscale up failed"; exit 1 }
+          $status = & $ts status 2>&1 | Out-String
+          if ($status -match "Logged out|NeedsLogin|Stopped") {
+            if ([string]::IsNullOrWhiteSpace($env:TS_AUTHKEY)) {
+              Write-Error "Tailscale is logged out and TAILSCALE_AUTH_KEY secret is missing."
+              exit 1
+            }
+            & $ts up --authkey="$env:TS_AUTHKEY" --hostname="rtx5090-$env:GITHUB_RUN_ID" --unattended
+            if ($LASTEXITCODE -ne 0) { Write-Error "tailscale up failed"; exit 1 }
+          }
           $ip = $null
           for ($i = 0; $i -lt 15 -and -not $ip; $i++) {
             $ip = (& $ts ip -4 2>$null | Select-Object -First 1)
@@ -355,134 +226,18 @@ jobs:
       - name: Show connection info
         shell: pwsh
         run: |
+          $user = if ("${{ inputs.create_user }}" -eq "true") { $env:RDP_USER } else { $env:USERNAME }
           Write-Host "=== WINDOWS ACCESS ==="
-          Write-Host "Address:  $env:TAILSCALE_IP"
-          Write-Host "Username: $env:RDP_USER"
-          Write-Host "Password: $env:RDP_PASSWORD"
+          Write-Host "RDP address:       $env:TAILSCALE_IP  (max 60 FPS, no HDR)"
+          Write-Host "Moonlight address: $env:TAILSCALE_IP  (HDR + high FPS)"
+          Write-Host "Username: $user"
+          Write-Host "Password: (your Windows password / the RDP_PASSWORD secret)"
           Write-Host "======================"
 
-      - name: Keep alive & animate rainbow
+      - name: Keep alive
         shell: pwsh
         run: |
-          Add-Type -AssemblyName System.Drawing
-          $sig = '[DllImport("user32.dll", CharSet=CharSet.Auto)] public static extern int SystemParametersInfo(int a, int b, string c, int d);'
-          $native = Add-Type -MemberDefinition $sig -Name NativeAnim -Namespace Win32 -PassThru
-          $wall = Join-Path $env:PUBLIC 'wall.jpg'
-          $w = 1920
-          $h = 1080
-          $text = 'Abdullah, Roblox programmer'
-          $subText = 'LUAU  •  ROBLOX STUDIO  •  AI WORKSPACE'
-          $baseColors = [System.Drawing.Color[]]@(
-            [System.Drawing.Color]::FromArgb(255, 255, 55, 85),
-            [System.Drawing.Color]::FromArgb(255, 255, 155, 20),
-            [System.Drawing.Color]::FromArgb(255, 255, 235, 40),
-            [System.Drawing.Color]::FromArgb(255, 50, 235, 130),
-            [System.Drawing.Color]::FromArgb(255, 40, 195, 255),
-            [System.Drawing.Color]::FromArgb(255, 135, 95, 255),
-            [System.Drawing.Color]::FromArgb(255, 240, 80, 255)
-          )
-          $basePos = [single[]]@(0.0, 0.17, 0.34, 0.51, 0.68, 0.85, 1.0)
-
-          function Add-RoundedRectPath {
-            param([System.Drawing.RectangleF]$Rect, [float]$Radius)
-            $path = [System.Drawing.Drawing2D.GraphicsPath]::new()
-            $d = $Radius * 2
-            $path.AddArc($Rect.X, $Rect.Y, $d, $d, 180, 90)
-            $path.AddArc($Rect.Right - $d, $Rect.Y, $d, $d, 270, 90)
-            $path.AddArc($Rect.Right - $d, $Rect.Bottom - $d, $d, $d, 0, 90)
-            $path.AddArc($Rect.X, $Rect.Bottom - $d, $d, $d, 90, 90)
-            $path.CloseFigure()
-            return $path
-          }
-
-          $steps = 4080
-          for ($s = 1; $s -le $steps; $s++) {
-            Start-Sleep -Seconds 5
-            $shift = ($s * 0.025) % 1.0
-
-            $bmp = [System.Drawing.Bitmap]::new($w, $h)
-            $g = [System.Drawing.Graphics]::FromImage($bmp)
-            $g.SmoothingMode = 'HighQuality'
-            $g.TextRenderingHint = 'AntiAliasGridFit'
-
-            $rect = [System.Drawing.Rectangle]::new(0, 0, $w, $h)
-            $c1 = [System.Drawing.Color]::FromArgb(10, 6, 24)
-            $c2 = [System.Drawing.Color]::FromArgb(36, 14, 72)
-            $bgBrush = [System.Drawing.Drawing2D.LinearGradientBrush]::new($rect, $c1, $c2, 35.0)
-            $g.FillRectangle($bgBrush, $rect)
-
-            $glowPath1 = [System.Drawing.Drawing2D.GraphicsPath]::new()
-            $glowPath1.AddEllipse(-200, -150, 900, 900)
-            $pgb1 = [System.Drawing.Drawing2D.PathGradientBrush]::new($glowPath1)
-            $pgb1.CenterColor = [System.Drawing.Color]::FromArgb(85, 130, 50, 255)
-            $pgb1.SurroundColors = [System.Drawing.Color[]]@([System.Drawing.Color]::Transparent)
-            $g.FillPath($pgb1, $glowPath1)
-
-            $glowPath2 = [System.Drawing.Drawing2D.GraphicsPath]::new()
-            $glowPath2.AddEllipse($w - 750, $h - 650, 950, 950)
-            $pgb2 = [System.Drawing.Drawing2D.PathGradientBrush]::new($glowPath2)
-            $pgb2.CenterColor = [System.Drawing.Color]::FromArgb(75, 0, 190, 255)
-            $pgb2.SurroundColors = [System.Drawing.Color[]]@([System.Drawing.Color]::Transparent)
-            $g.FillPath($pgb2, $glowPath2)
-
-            $gridPen = [System.Drawing.Pen]::new([System.Drawing.Color]::FromArgb(16, 255, 255, 255), 1)
-            for ($gx = 0; $gx -lt $w; $gx += 60) { $g.DrawLine($gridPen, $gx, 0, $gx, $h) }
-            for ($gy = 0; $gy -lt $h; $gy += 60) { $g.DrawLine($gridPen, 0, $gy, $w, $gy) }
-
-            $cardRect = [System.Drawing.RectangleF]::new(240, 355, 1440, 340)
-            $cardPath = Add-RoundedRectPath -Rect $cardRect -Radius 34
-            $cardFill = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(135, 16, 12, 34))
-            $g.FillPath($cardFill, $cardPath)
-
-            $borderBrush = [System.Drawing.Drawing2D.LinearGradientBrush]::new(
-              [System.Drawing.PointF]::new($cardRect.Left, $cardRect.Top),
-              [System.Drawing.PointF]::new($cardRect.Right, $cardRect.Bottom),
-              [System.Drawing.Color]::Cyan,
-              [System.Drawing.Color]::Magenta
-            )
-            $pairs = for ($k = 0; $k -lt 7; $k++) {
-              $val = ($basePos[$k] + $shift) % 1.0
-              [PSCustomObject]@{ Pos = [single]$val; Col = $baseColors[$k] }
-            }
-            $sorted = $pairs | Sort-Object Pos
-            $blend = [System.Drawing.Drawing2D.ColorBlend]::new(9)
-            $cols = New-Object 'System.Drawing.Color[]' 9
-            $poss = New-Object 'single[]' 9
-            $cols[0] = ($sorted[-1]).Col; $poss[0] = [single]0.0
-            for ($k = 0; $k -lt 7; $k++) {
-              $cols[$k + 1] = $sorted[$k].Col
-              $poss[$k + 1] = [single][Math]::Min([Math]::Max($sorted[$k].Pos, 0.001), 0.999)
-            }
-            $cols[8] = ($sorted[0]).Col; $poss[8] = [single]1.0
-            $blend.Colors = $cols
-            $blend.Positions = $poss
-            $borderBrush.InterpolationColors = $blend
-
-            $borderPen = [System.Drawing.Pen]::new($borderBrush, 3.5)
-            $g.DrawPath($borderPen, $cardPath)
-
-            $font = [System.Drawing.Font]::new('Segoe UI', 76, ([System.Drawing.FontStyle]::Bold))
-            $sf = [System.Drawing.StringFormat]::new()
-            $sf.Alignment = 'Center'
-            $sf.LineAlignment = 'Center'
-            $titleBox = [System.Drawing.RectangleF]::new(240, 385, 1440, 180)
-            $shadowBox = [System.Drawing.RectangleF]::new(240, 391, 1440, 180)
-            $shadowBrush = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(180, 5, 2, 15))
-
-            $g.DrawString($text, $font, $shadowBrush, $shadowBox, $sf)
-            $g.DrawString($text, $font, $borderBrush, $titleBox, $sf)
-
-            $subFont = [System.Drawing.Font]::new('Segoe UI Semibold', 22, ([System.Drawing.FontStyle]::Bold))
-            $subBrush = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(215, 210, 220, 255))
-            $subBox = [System.Drawing.RectangleF]::new(240, 565, 1440, 75)
-            $g.DrawString($subText, $subFont, $subBrush, $subBox, $sf)
-
-            $bmp.Save($wall, [System.Drawing.Imaging.ImageFormat]::Jpeg)
-
-            $subBrush.Dispose(); $subFont.Dispose(); $shadowBrush.Dispose(); $font.Dispose()
-            $borderPen.Dispose(); $borderBrush.Dispose(); $cardFill.Dispose(); $cardPath.Dispose()
-            $gridPen.Dispose(); $pgb2.Dispose(); $glowPath2.Dispose(); $pgb1.Dispose(); $glowPath1.Dispose()
-            $bgBrush.Dispose(); $g.Dispose(); $bmp.Dispose()
-
-            $native::SystemParametersInfo(20, 0, $wall, 3) | Out-Null
+          $end = (Get-Date).AddMinutes(340)
+          while ((Get-Date) -lt $end) {
+            Start-Sleep -Seconds 60
           }
