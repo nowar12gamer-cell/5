@@ -7,7 +7,7 @@ on:
         type: string
         default: "windows-2022"
       install_game_tools:
-        description: "Install Steam, Rockstar Launcher and FiveM?"
+        description: "Install Steam?"
         type: boolean
         default: true
       install_dev_tools:
@@ -52,6 +52,61 @@ jobs:
           }
           Write-Host "`n=== Storage ==="
           $disk | ForEach-Object { "{0} | {1} GB" -f $_.Model, [math]::Round($_.Size / 1GB) }
+
+      - name: Free disk space (remove preinstalled tools, keep Chrome)
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          function Get-FreeGB { [math]::Round((Get-PSDrive C).Free / 1GB, 1) }
+          Write-Host "Free space before: $(Get-FreeGB) GB"
+
+          # Stop services that may lock files
+          Get-Service | Where-Object { $_.Name -match '^(MSSQL|SQLWriter|SQLBrowser|SQLTELEMETRY|postgresql|MongoDB|mysql|MySQL|docker|com\.docker|wuauserv)' } | ForEach-Object {
+            Stop-Service -Name $_.Name -Force -ErrorAction SilentlyContinue
+            Set-Service -Name $_.Name -StartupType Disabled -ErrorAction SilentlyContinue
+          }
+
+          # Big preinstalled tools only. Chrome, PowerShell, 7-Zip, Chocolatey and the runner itself are NOT touched.
+          $paths = @(
+            'C:\Program Files\Microsoft Visual Studio',
+            'C:\Program Files (x86)\Microsoft Visual Studio',
+            'C:\ProgramData\Microsoft\VisualStudio',
+            'C:\Program Files (x86)\Windows Kits',
+            'C:\Program Files (x86)\Microsoft SDKs',
+            'C:\Android',
+            'C:\Program Files (x86)\Android',
+            'C:\hostedtoolcache',
+            'C:\Program Files\Microsoft SQL Server',
+            'C:\Program Files (x86)\Microsoft SQL Server',
+            'C:\Program Files\PostgreSQL',
+            'C:\Program Files\MongoDB',
+            'C:\Program Files\LLVM',
+            'C:\Program Files\Mozilla Firefox',
+            'C:\Program Files\Eclipse Adoptium',
+            'C:\Program Files\Java',
+            'C:\Program Files\R',
+            'C:\Program Files\Unity Hub',
+            'C:\Program Files (x86)\Google\Cloud SDK',
+            'C:\ProgramData\docker',
+            'C:\ProgramData\Package Cache',
+            'C:\Windows\SoftwareDistribution\Download',
+            'C:\Strawberry',
+            'C:\mingw64',
+            'C:\msys64',
+            'C:\Miniconda',
+            'C:\SeleniumWebDrivers',
+            "$env:USERPROFILE\.rustup",
+            "$env:USERPROFILE\.cargo"
+          )
+          foreach ($p in $paths) {
+            if (Test-Path $p) {
+              Write-Host "Removing $p"
+              cmd /c "rd /s /q `"$p`"" 2>$null | Out-Null
+            }
+          }
+
+          Remove-Item -Path "$env:TEMP\*" -Recurse -Force -ErrorAction SilentlyContinue
+          Write-Host "Free space after: $(Get-FreeGB) GB"
 
       - name: Enable RDP and create user Abdullah
         shell: pwsh
@@ -356,30 +411,13 @@ jobs:
 
           Write-Host "Premium UI customization applied."
 
-      - name: Install Steam, Rockstar Launcher and FiveM
+      - name: Install Steam
         if: ${{ inputs.install_game_tools }}
         continue-on-error: true
         shell: pwsh
         run: |
-          $desk = [Environment]::GetFolderPath('CommonDesktopDirectory')
-
-          # Steam
           choco install steam-client -y --no-progress
-
-          # Rockstar Games Launcher: tries a silent install with a 5 minute timeout
-          $rs = "$env:TEMP\Rockstar-Games-Launcher.exe"
-          Invoke-WebRequest -Uri "https://gamedownloads.rockstargames.com/public/installer/Rockstar-Games-Launcher.exe" -OutFile $rs -UseBasicParsing
-          Copy-Item $rs (Join-Path $desk "Rockstar-Games-Launcher-Installer.exe") -Force
-          $p = Start-Process -FilePath $rs -ArgumentList "/S" -PassThru
-          if (-not $p.WaitForExit(300000)) {
-            Write-Host "Rockstar installer did not finish silently, use the installer on the Desktop."
-            $p.Kill()
-          }
-
-          # FiveM: stays on the Desktop, it asks for your GTA V folder on first run
-          Invoke-WebRequest -Uri "https://runtime.fivem.net/client/FiveM.exe" -OutFile (Join-Path $desk "FiveM.exe") -UseBasicParsing
-
-          Write-Host "Steam, Rockstar Launcher and FiveM are ready."
+          Write-Host "Steam is ready."
 
       - name: Install dev tools and set up a FiveM server
         if: ${{ inputs.install_dev_tools }}
@@ -387,6 +425,21 @@ jobs:
         shell: pwsh
         run: |
           choco install git nodejs-lts vscode mariadb heidisql -y --no-progress
+
+          # VS Code extensions (shared folder, so Abdullah gets them too)
+          $extDir = 'C:\vscode-extensions'
+          New-Item -ItemType Directory -Force -Path $extDir | Out-Null
+          $code = 'C:\Program Files\Microsoft VS Code\bin\code.cmd'
+          $extensions = @(
+            'sumneko.lua',
+            'overextended.cfxlua-vscode',
+            'esbenp.prettier-vscode',
+            'ritwickdey.liveserver',
+            'formulahendry.auto-rename-tag'
+          )
+          foreach ($e in $extensions) {
+            & $code --install-extension $e --extensions-dir $extDir --force
+          }
 
           # Refresh PATH so git is visible in this same step
           $env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')
@@ -429,14 +482,12 @@ jobs:
           $lines = @('@echo off')
           if ("${{ inputs.install_game_tools }}" -eq "true") {
             $lines += 'start "" "C:\Program Files (x86)\Steam\steam.exe"'
-            $lines += 'start "" "C:\Program Files\Rockstar Games\Launcher\Launcher.exe"'
-            $lines += "start `"`" `"$desk\FiveM.exe`""
           }
           if ("${{ inputs.install_dev_tools }}" -eq "true") {
-            $lines += 'start "" "C:\Program Files\Microsoft VS Code\Code.exe" "C:\FXServer\server-data"'
+            $lines += 'start "" "C:\Program Files\Microsoft VS Code\Code.exe" --extensions-dir C:\vscode-extensions "C:\FXServer\server-data"'
             $lines += 'start "" "C:\FXServer\start-server.bat"'
             $lines += 'timeout /t 20 /nobreak >nul'
-            $lines += 'start "" "C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe" http://localhost:40120'
+            $lines += 'start "" "C:\Program Files\Google\Chrome\Application\chrome.exe" http://localhost:40120'
           }
           $lines | Set-Content -Path (Join-Path $startup "open-everything.bat") -Encoding ASCII
 
