@@ -3,11 +3,15 @@ on:
   workflow_dispatch:
     inputs:
       runner:
-        description: "Runner label (windows-latest, or the name of your GPU runner)"
+        description: "Runner label (windows-2022 is the closest to Windows 10, or the name of your GPU runner)"
         type: string
-        default: "windows-latest"
-      install_apps:
-        description: "Install Roblox Studio, ChatGPT and Claude?"
+        default: "windows-2022"
+      install_game_tools:
+        description: "Install Steam, Rockstar Launcher and FiveM?"
+        type: boolean
+        default: true
+      install_dev_tools:
+        description: "Install VS Code, Git, Node.js, MariaDB, HeidiSQL and a FiveM server (txAdmin)?"
         type: boolean
         default: true
       install_sunshine:
@@ -94,8 +98,8 @@ jobs:
           $w = 1920
           $h = 1080
           $wall = Join-Path $env:PUBLIC 'wall.jpg'
-          $text = 'Abdullah, Roblox programmer'
-          $subText = 'LUAU  •  ROBLOX STUDIO  •  AI WORKSPACE'
+          $text = 'Abdullah, FiveM programmer'
+          $subText = 'LUA  •  FIVEM  •  WEB DEVELOPER'
 
           $sig = '[DllImport("user32.dll", CharSet=CharSet.Auto)] public static extern int SystemParametersInfo(int a, int b, string c, int d);'
           $native = Add-Type -MemberDefinition $sig -Name Native -Namespace Win32 -PassThru
@@ -352,51 +356,91 @@ jobs:
 
           Write-Host "Premium UI customization applied."
 
-      - name: Install Roblox Studio, ChatGPT and Claude
-        if: ${{ inputs.install_apps }}
+      - name: Install Steam, Rockstar Launcher and FiveM
+        if: ${{ inputs.install_game_tools }}
         continue-on-error: true
         shell: pwsh
         run: |
-          if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
-            Write-Host "winget not available on this runner, using direct download for Roblox Studio only."
-            $studioInstaller = "$env:TEMP\RobloxStudioInstaller.exe"
-            Invoke-WebRequest -Uri "https://setup.rbxcdn.com/RobloxStudioInstaller.exe" -OutFile $studioInstaller -UseBasicParsing
-            Start-Process -FilePath $studioInstaller -ArgumentList "/silent" -Wait
-            exit 0
+          $desk = [Environment]::GetFolderPath('CommonDesktopDirectory')
+
+          # Steam
+          choco install steam-client -y --no-progress
+
+          # Rockstar Games Launcher: tries a silent install with a 5 minute timeout
+          $rs = "$env:TEMP\Rockstar-Games-Launcher.exe"
+          Invoke-WebRequest -Uri "https://gamedownloads.rockstargames.com/public/installer/Rockstar-Games-Launcher.exe" -OutFile $rs -UseBasicParsing
+          Copy-Item $rs (Join-Path $desk "Rockstar-Games-Launcher-Installer.exe") -Force
+          $p = Start-Process -FilePath $rs -ArgumentList "/S" -PassThru
+          if (-not $p.WaitForExit(300000)) {
+            Write-Host "Rockstar installer did not finish silently, use the installer on the Desktop."
+            $p.Kill()
           }
 
-          winget source update --disable-interactivity | Out-Null
+          # FiveM: stays on the Desktop, it asks for your GTA V folder on first run
+          Invoke-WebRequest -Uri "https://runtime.fivem.net/client/FiveM.exe" -OutFile (Join-Path $desk "FiveM.exe") -UseBasicParsing
 
-          $studioInstalled = $false
-          winget install --id Roblox.RobloxStudio --exact --silent --accept-package-agreements --accept-source-agreements
-          if ($LASTEXITCODE -eq 0) { $studioInstalled = $true }
-          if (-not $studioInstalled) {
-            $studioInstaller = "$env:TEMP\RobloxStudioInstaller.exe"
-            Invoke-WebRequest -Uri "https://setup.rbxcdn.com/RobloxStudioInstaller.exe" -OutFile $studioInstaller -UseBasicParsing
-            Start-Process -FilePath $studioInstaller -ArgumentList "/silent" -Wait
+          Write-Host "Steam, Rockstar Launcher and FiveM are ready."
+
+      - name: Install dev tools and set up a FiveM server
+        if: ${{ inputs.install_dev_tools }}
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          choco install git nodejs-lts vscode mariadb heidisql -y --no-progress
+
+          # Refresh PATH so git is visible in this same step
+          $env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')
+
+          # FiveM server (FXServer) from the official artifacts
+          $root = 'C:\FXServer'
+          New-Item -ItemType Directory -Force -Path "$root\server", "$root\server-data" | Out-Null
+
+          $ver = Invoke-RestMethod -Uri "https://changelogs-live.fivem.net/api/changelog/versions/win32/server"
+          $url = $ver.latest_download
+          $file = Join-Path $root ("server" + [System.IO.Path]::GetExtension($url))
+          Invoke-WebRequest -Uri $url -OutFile $file -UseBasicParsing
+          & "$env:ProgramFiles\7-Zip\7z.exe" x $file "-o$root\server" -y | Out-Null
+
+          # Default server resources
+          git clone https://github.com/citizenfx/cfx-server-data.git "$root\server-data"
+
+          # Server start script (txAdmin opens on port 40120)
+          @(
+            '@echo off',
+            'cd /d C:\FXServer\server-data',
+            'C:\FXServer\server\FXServer.exe +set serverProfile dev',
+            'pause'
+          ) | Set-Content -Path "$root\start-server.bat" -Encoding ASCII
+
+          # Only reachable through Tailscale
+          New-NetFirewallRule -DisplayName "FXServer-TCP" -Direction Inbound -Action Allow -Protocol TCP -LocalPort 30120,40120 -RemoteAddress 100.64.0.0/10 -ErrorAction SilentlyContinue | Out-Null
+          New-NetFirewallRule -DisplayName "FXServer-UDP" -Direction Inbound -Action Allow -Protocol UDP -LocalPort 30120 -RemoteAddress 100.64.0.0/10 -ErrorAction SilentlyContinue | Out-Null
+
+          Write-Host "Dev tools and FiveM server installed."
+
+      - name: Auto-open everything when Abdullah logs in
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          # Runs for every user at logon (All Users Startup folder)
+          $startup = "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\Startup"
+          $desk = [Environment]::GetFolderPath('CommonDesktopDirectory')
+
+          $lines = @('@echo off')
+          if ("${{ inputs.install_game_tools }}" -eq "true") {
+            $lines += 'start "" "C:\Program Files (x86)\Steam\steam.exe"'
+            $lines += 'start "" "C:\Program Files\Rockstar Games\Launcher\Launcher.exe"'
+            $lines += "start `"`" `"$desk\FiveM.exe`""
           }
-
-          winget install --id OpenAI.ChatGPT --exact --silent --accept-package-agreements --accept-source-agreements
-          winget install --id Anthropic.Claude --exact --silent --accept-package-agreements --accept-source-agreements
-
-          $wsh = New-Object -ComObject WScript.Shell
-          $pubDesk = [Environment]::GetFolderPath('CommonDesktopDirectory')
-
-          $chatgptExe = Get-ChildItem -Path "$env:ProgramFiles\WindowsApps", "$env:LOCALAPPDATA\Programs" -Filter "ChatGPT.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-          if ($chatgptExe) {
-            $sc1 = $wsh.CreateShortcut((Join-Path $pubDesk "ChatGPT.lnk"))
-            $sc1.TargetPath = $chatgptExe.FullName
-            $sc1.Save()
+          if ("${{ inputs.install_dev_tools }}" -eq "true") {
+            $lines += 'start "" "C:\Program Files\Microsoft VS Code\Code.exe" "C:\FXServer\server-data"'
+            $lines += 'start "" "C:\FXServer\start-server.bat"'
+            $lines += 'timeout /t 20 /nobreak >nul'
+            $lines += 'start "" "C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe" http://localhost:40120'
           }
+          $lines | Set-Content -Path (Join-Path $startup "open-everything.bat") -Encoding ASCII
 
-          $claudeExe = Get-ChildItem -Path "$env:LOCALAPPDATA\AnthropicClaude", "$env:LOCALAPPDATA\Programs", "$env:ProgramFiles" -Filter "claude.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-          if ($claudeExe) {
-            $sc2 = $wsh.CreateShortcut((Join-Path $pubDesk "Claude AI.lnk"))
-            $sc2.TargetPath = $claudeExe.FullName
-            $sc2.Save()
-          }
-
-          Write-Host "Roblox Studio, ChatGPT, and Claude AI installed."
+          Write-Host "Auto-open script created."
 
       - name: Install Sunshine (HDR + high FPS)
         if: ${{ inputs.install_sunshine }}
@@ -458,8 +502,8 @@ jobs:
           $wall = Join-Path $env:PUBLIC 'wall.jpg'
           $w = 1920
           $h = 1080
-          $text = 'Abdullah, Roblox programmer'
-          $subText = 'LUAU  •  ROBLOX STUDIO  •  AI WORKSPACE'
+          $text = 'Abdullah, FiveM programmer'
+          $subText = 'LUA  •  FIVEM  •  WEB DEVELOPER'
           $baseColors = [System.Drawing.Color[]]@(
             [System.Drawing.Color]::FromArgb(255, 255, 55, 85),
             [System.Drawing.Color]::FromArgb(255, 255, 155, 20),
