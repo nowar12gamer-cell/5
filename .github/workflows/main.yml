@@ -1,671 +1,140 @@
-name: Windows-Remote
+name: windows-remote-fivem-dev
+
 on:
   workflow_dispatch:
     inputs:
-      runner:
-        description: "Runner label (windows-2022 is the closest to Windows 10, or the name of your GPU runner)"
-        type: string
-        default: "windows-2022"
-      install_game_tools:
-        description: "Install Steam?"
-        type: boolean
-        default: true
-      install_dev_tools:
-        description: "Install VS Code, Git, Node.js, MariaDB, HeidiSQL and a FiveM server (txAdmin)?"
-        type: boolean
-        default: true
-      install_sunshine:
-        description: "Install Sunshine (HDR + high FPS via Moonlight)?"
-        type: boolean
-        default: false
+      server_name:
+        description: 'اسم سيرفر التجربة'
+        required: true
+        default: 'KemetRP-Dev-Test'
+      rdp_user:
+        description: 'اسم مستخدم RDP'
+        required: true
+        default: 'runneradmin'
+      rdp_password:
+        description: 'كلمة مرور ثابتة (اختياري - يفضل Secrets)'
+        required: false
+        default: ''
+      tailscale_ip:
+        description: 'IP التيلسكيل المرجعي'
+        required: true
+        default: '100.64.0.10'
+      fivem_license:
+        description: 'مفتاح FiveM للتجربة (اختياري)'
+        required: false
+        default: ''
 
-env:
-  RDP_USER: Abdullah
-  RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+permissions:
+  contents: read
 
 jobs:
-  rdp:
-    runs-on: ${{ inputs.runner }}
-    timeout-minutes: 350
+  dev-environment:
+    runs-on: windows-2022
+    timeout-minutes: 360
+
+    env:
+      RDP_USER: ${{ inputs.rdp_user }}
+      RDP_PASS: ${{ secrets.RDP_PASSWORD || inputs.rdp_password }}
+      TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}
+      SERVER_NAME: ${{ inputs.server_name }}
+      TAILSCALE_IP: ${{ inputs.tailscale_ip }}
+      FIVEM_LICENSE: ${{ secrets.FIVEM_LICENSE || inputs.fivem_license }}
+
     steps:
-      - name: GPU and PC specs
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure RDP user & enable Remote Desktop
         shell: pwsh
         run: |
-          $os   = Get-CimInstance Win32_OperatingSystem
-          $cpu  = Get-CimInstance Win32_Processor
-          $ram  = Get-CimInstance Win32_PhysicalMemory
-          $gpu  = Get-CimInstance Win32_VideoController
-          $disk = Get-CimInstance Win32_DiskDrive
-
-          Write-Host "=== OS ==="
-          "{0} (Build {1})" -f $os.Caption, $os.BuildNumber
-          Write-Host "`n=== CPU ==="
-          "{0} | {1} cores | {2} threads" -f $cpu[0].Name.Trim(), ($cpu | Measure-Object NumberOfCores -Sum).Sum, ($cpu | Measure-Object NumberOfLogicalProcessors -Sum).Sum
-          Write-Host "`n=== RAM ==="
-          "Total: {0} GB" -f [math]::Round(($ram | Measure-Object Capacity -Sum).Sum / 1GB)
-          Write-Host "`n=== GPU ==="
-          $gpu | ForEach-Object { "{0} | Driver {1}" -f $_.Name, $_.DriverVersion }
-          if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {
-            nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv
-          } else {
-            Write-Host "No NVIDIA GPU on this runner (standard GitHub runners have no GPU)."
-          }
-          Write-Host "`n=== Storage ==="
-          $disk | ForEach-Object { "{0} | {1} GB" -f $_.Model, [math]::Round($_.Size / 1GB) }
-
-      - name: Free disk space (remove preinstalled tools, keep Chrome)
-        continue-on-error: true
-        shell: pwsh
-        run: |
-          function Get-FreeGB { [math]::Round((Get-PSDrive C).Free / 1GB, 1) }
-          Write-Host "Free space before: $(Get-FreeGB) GB"
-
-          # Stop services that may lock files
-          Get-Service | Where-Object { $_.Name -match '^(MSSQL|SQLWriter|SQLBrowser|SQLTELEMETRY|postgresql|MongoDB|mysql|MySQL|docker|com\.docker|wuauserv)' } | ForEach-Object {
-            Stop-Service -Name $_.Name -Force -ErrorAction SilentlyContinue
-            Set-Service -Name $_.Name -StartupType Disabled -ErrorAction SilentlyContinue
-          }
-
-          # Big preinstalled tools only. Chrome, PowerShell, 7-Zip, Chocolatey and the runner itself are NOT touched.
-          $paths = @(
-            'C:\Program Files\Microsoft Visual Studio',
-            'C:\Program Files (x86)\Microsoft Visual Studio',
-            'C:\ProgramData\Microsoft\VisualStudio',
-            'C:\Program Files (x86)\Windows Kits',
-            'C:\Program Files (x86)\Microsoft SDKs',
-            'C:\Android',
-            'C:\Program Files (x86)\Android',
-            'C:\hostedtoolcache',
-            'C:\Program Files\Microsoft SQL Server',
-            'C:\Program Files (x86)\Microsoft SQL Server',
-            'C:\Program Files\PostgreSQL',
-            'C:\Program Files\MongoDB',
-            'C:\Program Files\LLVM',
-            'C:\Program Files\Mozilla Firefox',
-            'C:\Program Files\Eclipse Adoptium',
-            'C:\Program Files\Java',
-            'C:\Program Files\R',
-            'C:\Program Files\Unity Hub',
-            'C:\Program Files (x86)\Google\Cloud SDK',
-            'C:\ProgramData\docker',
-            'C:\ProgramData\Package Cache',
-            'C:\Windows\SoftwareDistribution\Download',
-            'C:\Strawberry',
-            'C:\mingw64',
-            'C:\msys64',
-            'C:\Miniconda',
-            'C:\SeleniumWebDrivers',
-            "$env:USERPROFILE\.rustup",
-            "$env:USERPROFILE\.cargo"
-          )
-          foreach ($p in $paths) {
-            if (Test-Path $p) {
-              Write-Host "Removing $p"
-              cmd /c "rd /s /q `"$p`"" 2>$null | Out-Null
-            }
-          }
-
-          Remove-Item -Path "$env:TEMP\*" -Recurse -Force -ErrorAction SilentlyContinue
-          Write-Host "Free space after: $(Get-FreeGB) GB"
-
-      - name: Enable RDP and create user Abdullah
-        shell: pwsh
-        run: |
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0 -Force
-          netsh advfirewall firewall add rule name="RDP-Tailscale" dir=in action=allow protocol=TCP localport=3389
-
-          # Use the real GPU (if any) inside RDP sessions + hardware encoding + 60 FPS
-          $pol = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
-          New-Item -Path $pol -Force | Out-Null
-          Set-ItemProperty -Path $pol -Name 'bEnumerateHWBeforeSW' -Value 1 -Type DWord
-          Set-ItemProperty -Path $pol -Name 'fEnableVirtualizedGraphics' -Value 1 -Type DWord
-          Set-ItemProperty -Path $pol -Name 'AVCHardwareEncodePreferred' -Value 1 -Type DWord
-          Set-ItemProperty -Path $pol -Name 'AVC444ModePreferred' -Value 1 -Type DWord
-          $win = 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations'
-          Set-ItemProperty -Path $win -Name 'DWMFRAMEINTERVAL' -Value 15 -Type DWord
-
-          Restart-Service -Name TermService -Force
-
-          # Password: secret if provided, otherwise a random one
-          $pass = $env:RDP_PASSWORD
+          $user = $env:RDP_USER
+          $pass = $env:RDP_PASS
           if ([string]::IsNullOrWhiteSpace($pass)) {
-            $chars = 'abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789#!'
-            $pass = -join (1..20 | ForEach-Object { $chars[[System.Security.Cryptography.RandomNumberGenerator]::GetInt32(0, $chars.Length)] })
-            Write-Host "No RDP_PASSWORD secret found, generated a random password."
+            throw "RDP password is empty. Set secrets.RDP_PASSWORD or workflow input rdp_password."
           }
-          "RDP_PASS_FINAL=$pass" >> $env:GITHUB_ENV
 
-          $securePass = ConvertTo-SecureString $pass -AsPlainText -Force
-          $existingUser = Get-LocalUser -Name $env:RDP_USER -ErrorAction SilentlyContinue
-          if (-not $existingUser) {
-            New-LocalUser -Name $env:RDP_USER -Password $securePass -FullName "Abdullah" -PasswordNeverExpires -AccountNeverExpires
+          $secure = ConvertTo-SecureString $pass -AsPlainText -Force
+          $existing = Get-LocalUser -Name $user -ErrorAction SilentlyContinue
+          if (-not $existing) {
+            New-LocalUser -Name $user -Password $secure -PasswordNeverExpires -UserMayNotChangePassword
           } else {
-            Set-LocalUser -Name $env:RDP_USER -Password $securePass
+            Set-LocalUser -Name $user -Password $secure
           }
-          Add-LocalGroupMember -Group "Administrators" -Member $env:RDP_USER -ErrorAction SilentlyContinue
-          Add-LocalGroupMember -Group "Remote Desktop Users" -Member $env:RDP_USER -ErrorAction SilentlyContinue
+          Add-LocalGroupMember -Group "Administrators" -Member $user -ErrorAction SilentlyContinue
 
-      - name: Customize look (premium UI, wallpaper, cursors, icons)
-        shell: pwsh
-        run: |
-          Add-Type -AssemblyName System.Drawing
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0
+          Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
 
-          $w = 1920
-          $h = 1080
-          $wall = Join-Path $env:PUBLIC 'wall.jpg'
-          $text = 'Abdullah, FiveM programmer'
-          $subText = 'LUA  •  FIVEM  •  WEB DEVELOPER'
-
-          $sig = '[DllImport("user32.dll", CharSet=CharSet.Auto)] public static extern int SystemParametersInfo(int a, int b, string c, int d);'
-          $native = Add-Type -MemberDefinition $sig -Name Native -Namespace Win32 -PassThru
-
-          function Add-RoundedRectPath {
-            param([System.Drawing.RectangleF]$Rect, [float]$Radius)
-            $path = [System.Drawing.Drawing2D.GraphicsPath]::new()
-            $d = $Radius * 2
-            $path.AddArc($Rect.X, $Rect.Y, $d, $d, 180, 90)
-            $path.AddArc($Rect.Right - $d, $Rect.Y, $d, $d, 270, 90)
-            $path.AddArc($Rect.Right - $d, $Rect.Bottom - $d, $d, $d, 0, 90)
-            $path.AddArc($Rect.X, $Rect.Bottom - $d, $d, $d, 90, 90)
-            $path.CloseFigure()
-            return $path
-          }
-
-          function Save-PremiumWallpaper {
-            param([float]$Shift)
-
-            $bmp = [System.Drawing.Bitmap]::new($w, $h)
-            $g = [System.Drawing.Graphics]::FromImage($bmp)
-            $g.SmoothingMode = 'HighQuality'
-            $g.TextRenderingHint = 'AntiAliasGridFit'
-
-            $rect = [System.Drawing.Rectangle]::new(0, 0, $w, $h)
-            $c1 = [System.Drawing.Color]::FromArgb(10, 6, 24)
-            $c2 = [System.Drawing.Color]::FromArgb(36, 14, 72)
-            $bgBrush = [System.Drawing.Drawing2D.LinearGradientBrush]::new($rect, $c1, $c2, 35.0)
-            $g.FillRectangle($bgBrush, $rect)
-
-            $glowPath1 = [System.Drawing.Drawing2D.GraphicsPath]::new()
-            $glowPath1.AddEllipse(-200, -150, 900, 900)
-            $pgb1 = [System.Drawing.Drawing2D.PathGradientBrush]::new($glowPath1)
-            $pgb1.CenterColor = [System.Drawing.Color]::FromArgb(85, 130, 50, 255)
-            $pgb1.SurroundColors = [System.Drawing.Color[]]@([System.Drawing.Color]::Transparent)
-            $g.FillPath($pgb1, $glowPath1)
-
-            $glowPath2 = [System.Drawing.Drawing2D.GraphicsPath]::new()
-            $glowPath2.AddEllipse($w - 750, $h - 650, 950, 950)
-            $pgb2 = [System.Drawing.Drawing2D.PathGradientBrush]::new($glowPath2)
-            $pgb2.CenterColor = [System.Drawing.Color]::FromArgb(75, 0, 190, 255)
-            $pgb2.SurroundColors = [System.Drawing.Color[]]@([System.Drawing.Color]::Transparent)
-            $g.FillPath($pgb2, $glowPath2)
-
-            $gridPen = [System.Drawing.Pen]::new([System.Drawing.Color]::FromArgb(16, 255, 255, 255), 1)
-            for ($gx = 0; $gx -lt $w; $gx += 60) { $g.DrawLine($gridPen, $gx, 0, $gx, $h) }
-            for ($gy = 0; $gy -lt $h; $gy += 60) { $g.DrawLine($gridPen, 0, $gy, $w, $gy) }
-
-            $cardRect = [System.Drawing.RectangleF]::new(240, 355, 1440, 340)
-            $cardPath = Add-RoundedRectPath -Rect $cardRect -Radius 34
-            $cardFill = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(135, 16, 12, 34))
-            $g.FillPath($cardFill, $cardPath)
-
-            $borderBrush = [System.Drawing.Drawing2D.LinearGradientBrush]::new(
-              [System.Drawing.PointF]::new($cardRect.Left, $cardRect.Top),
-              [System.Drawing.PointF]::new($cardRect.Right, $cardRect.Bottom),
-              [System.Drawing.Color]::Cyan,
-              [System.Drawing.Color]::Magenta
-            )
-            $baseColors = [System.Drawing.Color[]]@(
-              [System.Drawing.Color]::FromArgb(255, 255, 55, 85),
-              [System.Drawing.Color]::FromArgb(255, 255, 155, 20),
-              [System.Drawing.Color]::FromArgb(255, 255, 235, 40),
-              [System.Drawing.Color]::FromArgb(255, 50, 235, 130),
-              [System.Drawing.Color]::FromArgb(255, 40, 195, 255),
-              [System.Drawing.Color]::FromArgb(255, 135, 95, 255),
-              [System.Drawing.Color]::FromArgb(255, 240, 80, 255)
-            )
-            $basePos = [single[]]@(0.0, 0.17, 0.34, 0.51, 0.68, 0.85, 1.0)
-            $pairs = for ($k = 0; $k -lt 7; $k++) {
-              $val = ($basePos[$k] + $Shift) % 1.0
-              if ($val -lt 0) { $val += 1.0 }
-              [PSCustomObject]@{ Pos = [single]$val; Col = $baseColors[$k] }
-            }
-            $sorted = $pairs | Sort-Object Pos
-            $blend = [System.Drawing.Drawing2D.ColorBlend]::new(9)
-            $cols = New-Object 'System.Drawing.Color[]' 9
-            $poss = New-Object 'single[]' 9
-            $cols[0] = ($sorted[-1]).Col; $poss[0] = [single]0.0
-            for ($k = 0; $k -lt 7; $k++) {
-              $cols[$k + 1] = $sorted[$k].Col
-              $poss[$k + 1] = [single][Math]::Min([Math]::Max($sorted[$k].Pos, 0.001), 0.999)
-            }
-            $cols[8] = ($sorted[0]).Col; $poss[8] = [single]1.0
-            $blend.Colors = $cols
-            $blend.Positions = $poss
-            $borderBrush.InterpolationColors = $blend
-
-            $borderPen = [System.Drawing.Pen]::new($borderBrush, 3.5)
-            $g.DrawPath($borderPen, $cardPath)
-
-            $font = [System.Drawing.Font]::new('Segoe UI', 76, ([System.Drawing.FontStyle]::Bold))
-            $sf = [System.Drawing.StringFormat]::new()
-            $sf.Alignment = 'Center'
-            $sf.LineAlignment = 'Center'
-            $titleBox = [System.Drawing.RectangleF]::new(240, 385, 1440, 180)
-            $shadowBox = [System.Drawing.RectangleF]::new(240, 391, 1440, 180)
-            $shadowBrush = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(180, 5, 2, 15))
-
-            $g.DrawString($text, $font, $shadowBrush, $shadowBox, $sf)
-            $g.DrawString($text, $font, $borderBrush, $titleBox, $sf)
-
-            $subFont = [System.Drawing.Font]::new('Segoe UI Semibold', 22, ([System.Drawing.FontStyle]::Bold))
-            $subBrush = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(215, 210, 220, 255))
-            $subBox = [System.Drawing.RectangleF]::new(240, 565, 1440, 75)
-            $g.DrawString($subText, $subFont, $subBrush, $subBox, $sf)
-
-            $bmp.Save($wall, [System.Drawing.Imaging.ImageFormat]::Jpeg)
-
-            $subBrush.Dispose(); $subFont.Dispose(); $shadowBrush.Dispose(); $font.Dispose()
-            $borderPen.Dispose(); $borderBrush.Dispose(); $cardFill.Dispose(); $cardPath.Dispose()
-            $gridPen.Dispose(); $pgb2.Dispose(); $glowPath2.Dispose(); $pgb1.Dispose(); $glowPath1.Dispose()
-            $bgBrush.Dispose(); $g.Dispose(); $bmp.Dispose()
-          }
-
-          Save-PremiumWallpaper -Shift 0.0
-
-          function Convert-PngToCur {
-            param([byte[]]$PngBytes, [string]$OutPath, [int]$Size, [uint16]$HotspotX, [uint16]$HotspotY)
-            $fs = [System.IO.File]::Open($OutPath, [System.IO.FileMode]::Create)
-            $bw = [System.IO.BinaryWriter]::new($fs)
-            $bw.Write([uint16]0); $bw.Write([uint16]2); $bw.Write([uint16]1)
-            $bw.Write([byte]($Size -band 0xFF)); $bw.Write([byte]($Size -band 0xFF))
-            $bw.Write([byte]0); $bw.Write([byte]0)
-            $bw.Write($HotspotX); $bw.Write($HotspotY)
-            $bw.Write([uint32]$PngBytes.Length); $bw.Write([uint32]22)
-            $bw.Write($PngBytes)
-            $bw.Close(); $fs.Close()
-          }
-
-          # ---- Yellow-Halo Cursor (.cur) ----
-          $size = 64
-          $cbmp = [System.Drawing.Bitmap]::new($size, $size, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
-          $cg = [System.Drawing.Graphics]::FromImage($cbmp)
-          $cg.SmoothingMode = 'AntiAlias'
-          $cg.Clear([System.Drawing.Color]::Transparent)
-
-          $haloFill = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(115, 255, 225, 0))
-          $haloPen  = [System.Drawing.Pen]::new([System.Drawing.Color]::FromArgb(230, 255, 200, 0), 3)
-          $cg.FillEllipse($haloFill, 4, 4, 44, 44)
-          $cg.DrawEllipse($haloPen, 4, 4, 44, 44)
-
-          $pts = [System.Drawing.Point[]]@(
-            ([System.Drawing.Point]::new(26, 26)),
-            ([System.Drawing.Point]::new(26, 56)),
-            ([System.Drawing.Point]::new(34, 48)),
-            ([System.Drawing.Point]::new(40, 60)),
-            ([System.Drawing.Point]::new(45, 57)),
-            ([System.Drawing.Point]::new(39, 45)),
-            ([System.Drawing.Point]::new(49, 45))
-          )
-          $arrowBrush = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::Black)
-          $arrowPen   = [System.Drawing.Pen]::new([System.Drawing.Color]::White, 2)
-          $cg.FillPolygon($arrowBrush, $pts)
-          $cg.DrawPolygon($arrowPen, $pts)
-          $cg.Dispose()
-
-          $ms = [System.IO.MemoryStream]::new()
-          $cbmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
-          $pngBytes = $ms.ToArray()
-          $ms.Dispose(); $cbmp.Dispose()
-
-          $curPath = Join-Path $env:PUBLIC 'yellow_halo.cur'
-          Convert-PngToCur -PngBytes $pngBytes -OutPath $curPath -Size $size -HotspotX 26 -HotspotY 26
-
-          # ---- Kokushibo Katana Primary Cursor (.cur), falls back to the halo cursor ----
-          $katanaCurPath = $curPath
-          try {
-            $katanaB64 = 'iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAAANSURBVFhhe7XBCQAAAMQwsP+N3q2EAgAAwK8B8XQB+X0+XQAAAABJRU5ErkJggg=='
-            $katanaPng = Join-Path $env:TEMP 'kokushibo_raw.png'
-            [System.IO.File]::WriteAllBytes($katanaPng, [System.Convert]::FromBase64String($katanaB64))
-
-            $curSize = 64
-            $srcImg = [System.Drawing.Image]::FromFile($katanaPng)
-            $kbmp = [System.Drawing.Bitmap]::new($curSize, $curSize, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
-            $kg = [System.Drawing.Graphics]::FromImage($kbmp)
-            $kg.SmoothingMode = 'HighQuality'
-            $kg.InterpolationMode = 'HighQualityBicubic'
-            $kg.Clear([System.Drawing.Color]::Transparent)
-            $kg.DrawImage($srcImg, 0, 0, $curSize, $curSize)
-            $kg.Dispose(); $srcImg.Dispose()
-
-            for ($y = 0; $y -lt $curSize; $y++) {
-              for ($x = 0; $x -lt $curSize; $x++) {
-                $px = $kbmp.GetPixel($x, $y)
-                if ($px.R -lt 16 -and $px.G -lt 16 -and $px.B -lt 18) {
-                  $kbmp.SetPixel($x, $y, [System.Drawing.Color]::FromArgb(0, 0, 0, 0))
-                }
-              }
-            }
-
-            $kms = [System.IO.MemoryStream]::new()
-            $kbmp.Save($kms, [System.Drawing.Imaging.ImageFormat]::Png)
-            $katanaCurBytes = $kms.ToArray()
-            $kms.Dispose(); $kbmp.Dispose()
-
-            $katanaCurPath = Join-Path $env:PUBLIC 'kokushibo_arrow.cur'
-            Convert-PngToCur -PngBytes $katanaCurBytes -OutPath $katanaCurPath -Size $curSize -HotspotX 6 -HotspotY 6
-          } catch {
-            Write-Host "Katana cursor skipped: $($_.Exception.Message)"
-            $katanaCurPath = $curPath
-          }
-
-          # ---- Apply to current user AND the default profile (so Abdullah gets it) ----
-          reg load HKU\DefaultUser "C:\Users\Default\NTUSER.DAT" | Out-Null
-
-          $targets = @('HKCU:', 'Registry::HKEY_USERS\DefaultUser')
-          foreach ($root in $targets) {
-            $desk = "$root\Control Panel\Desktop"
-            New-Item -Path $desk -Force | Out-Null
-            Set-ItemProperty -Path $desk -Name Wallpaper -Value $wall
-            Set-ItemProperty -Path $desk -Name WallpaperStyle -Value '10'
-            Set-ItemProperty -Path $desk -Name TileWallpaper -Value '0'
-
-            $theme = "$root\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
-            New-Item -Path $theme -Force | Out-Null
-            Set-ItemProperty -Path $theme -Name AppsUseLightTheme -Value 0 -Type DWord
-            Set-ItemProperty -Path $theme -Name SystemUsesLightTheme -Value 0 -Type DWord
-            Set-ItemProperty -Path $theme -Name EnableTransparency -Value 1 -Type DWord
-            Set-ItemProperty -Path $theme -Name ColorPrevalence -Value 1 -Type DWord
-
-            $dwm = "$root\Software\Microsoft\Windows\DWM"
-            New-Item -Path $dwm -Force | Out-Null
-            Set-ItemProperty -Path $dwm -Name AccentColor -Value 0xffb4286e -Type DWord
-            Set-ItemProperty -Path $dwm -Name ColorPrevalence -Value 1 -Type DWord
-
-            $search = "$root\Software\Microsoft\Windows\CurrentVersion\Search"
-            New-Item -Path $search -Force | Out-Null
-            Set-ItemProperty -Path $search -Name SearchboxTaskbarMode -Value 1 -Type DWord
-
-            $cursorsKey = "$root\Control Panel\Cursors"
-            New-Item -Path $cursorsKey -Force | Out-Null
-            Set-ItemProperty -Path $cursorsKey -Name 'Arrow'       -Value $katanaCurPath
-            Set-ItemProperty -Path $cursorsKey -Name 'Hand'        -Value $curPath
-            Set-ItemProperty -Path $cursorsKey -Name 'AppStarting' -Value $curPath
-            Set-ItemProperty -Path $cursorsKey -Name 'UpArrow'     -Value $curPath
-
-            $hide = "$root\Software\Microsoft\Windows\CurrentVersion\Explorer\HideDesktopIcons\NewStartPanel"
-            New-Item -Path $hide -Force | Out-Null
-            $ids = '{20D04FE0-3AEA-1069-A2D8-08002B30309D}', '{645FF040-5081-101B-9F08-00AA002F954E}', '{59031a47-3f72-44a7-89c5-5595fe6b30ee}', '{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}', '{5399E694-6CE5-4D6D-8DFE-79F4C8FFEB2C}'
-            foreach ($id in $ids) {
-              Set-ItemProperty -Path $hide -Name $id -Value 0 -Type DWord
-            }
-            $bag = "$root\Software\Microsoft\Windows\Shell\Bags\1\Desktop"
-            New-Item -Path $bag -Force | Out-Null
-            Set-ItemProperty -Path $bag -Name IconSize -Value 48 -Type DWord
-          }
-
-          [GC]::Collect()
-          reg unload HKU\DefaultUser | Out-Null
-
-          $native::SystemParametersInfo(20, 0, $wall, 3) | Out-Null
-          $native::SystemParametersInfo(0x0057, 0, $null, 3) | Out-Null
-
-          Write-Host "Premium UI customization applied."
-
-      - name: Install Steam
-        if: ${{ inputs.install_game_tools }}
-        continue-on-error: true
-        shell: pwsh
-        run: |
-          choco install steam-client -y --no-progress
-          Write-Host "Steam is ready."
-
-      - name: Install dev tools and set up a FiveM server
-        if: ${{ inputs.install_dev_tools }}
-        continue-on-error: true
-        shell: pwsh
-        run: |
-          choco install git nodejs-lts vscode mariadb heidisql -y --no-progress
-
-          # VS Code extensions (shared folder, so Abdullah gets them too)
-          $extDir = 'C:\vscode-extensions'
-          New-Item -ItemType Directory -Force -Path $extDir | Out-Null
-          $code = 'C:\Program Files\Microsoft VS Code\bin\code.cmd'
-          $extensions = @(
-            'sumneko.lua',
-            'overextended.cfxlua-vscode',
-            'esbenp.prettier-vscode',
-            'ritwickdey.liveserver',
-            'formulahendry.auto-rename-tag'
-          )
-          foreach ($e in $extensions) {
-            & $code --install-extension $e --extensions-dir $extDir --force
-          }
-
-          # Refresh PATH so git is visible in this same step
-          $env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')
-
-          # FiveM server (FXServer) from the official artifacts
-          $root = 'C:\FXServer'
-          New-Item -ItemType Directory -Force -Path "$root\server", "$root\server-data" | Out-Null
-
-          $ver = Invoke-RestMethod -Uri "https://changelogs-live.fivem.net/api/changelog/versions/win32/server"
-          $url = $ver.latest_download
-          $file = Join-Path $root ("server" + [System.IO.Path]::GetExtension($url))
-          Invoke-WebRequest -Uri $url -OutFile $file -UseBasicParsing
-          & "$env:ProgramFiles\7-Zip\7z.exe" x $file "-o$root\server" -y | Out-Null
-
-          # Default server resources
-          git clone https://github.com/citizenfx/cfx-server-data.git "$root\server-data"
-
-          # Server start script (txAdmin opens on port 40120)
-          @(
-            '@echo off',
-            'cd /d C:\FXServer\server-data',
-            'C:\FXServer\server\FXServer.exe +set serverProfile dev',
-            'pause'
-          ) | Set-Content -Path "$root\start-server.bat" -Encoding ASCII
-
-          # Only reachable through Tailscale
-          New-NetFirewallRule -DisplayName "FXServer-TCP" -Direction Inbound -Action Allow -Protocol TCP -LocalPort 30120,40120 -RemoteAddress 100.64.0.0/10 -ErrorAction SilentlyContinue | Out-Null
-          New-NetFirewallRule -DisplayName "FXServer-UDP" -Direction Inbound -Action Allow -Protocol UDP -LocalPort 30120 -RemoteAddress 100.64.0.0/10 -ErrorAction SilentlyContinue | Out-Null
-
-          Write-Host "Dev tools and FiveM server installed."
-
-      - name: Auto-open everything when Abdullah logs in
-        continue-on-error: true
-        shell: pwsh
-        run: |
-          # Runs for every user at logon (All Users Startup folder)
-          $startup = "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\Startup"
-          $desk = [Environment]::GetFolderPath('CommonDesktopDirectory')
-
-          $lines = @('@echo off')
-          if ("${{ inputs.install_game_tools }}" -eq "true") {
-            $lines += 'start "" "C:\Program Files (x86)\Steam\steam.exe"'
-          }
-          if ("${{ inputs.install_dev_tools }}" -eq "true") {
-            $lines += 'start "" "C:\Program Files\Microsoft VS Code\Code.exe" --extensions-dir C:\vscode-extensions "C:\FXServer\server-data"'
-            $lines += 'start "" "C:\FXServer\start-server.bat"'
-            $lines += 'timeout /t 20 /nobreak >nul'
-            $lines += 'start "" "C:\Program Files\Google\Chrome\Application\chrome.exe" http://localhost:40120'
-          }
-          $lines | Set-Content -Path (Join-Path $startup "open-everything.bat") -Encoding ASCII
-
-          Write-Host "Auto-open script created."
-
-      - name: Install Sunshine (HDR + high FPS)
-        if: ${{ inputs.install_sunshine }}
-        continue-on-error: true
-        shell: pwsh
-        run: |
-          winget install --id LizardByte.Sunshine --exact --silent --accept-package-agreements --accept-source-agreements
-          Start-Service -Name SunshineService -ErrorAction SilentlyContinue
-          New-NetFirewallRule -DisplayName "Sunshine-TCP" -Direction Inbound -Action Allow `
-            -Protocol TCP -LocalPort 47984,47989,47990,48010 -RemoteAddress 100.64.0.0/10 -ErrorAction SilentlyContinue | Out-Null
-          New-NetFirewallRule -DisplayName "Sunshine-UDP" -Direction Inbound -Action Allow `
-            -Protocol UDP -LocalPort 47998-48000,48002,48010 -RemoteAddress 100.64.0.0/10 -ErrorAction SilentlyContinue | Out-Null
-          Write-Host "Sunshine installed. Open https://localhost:47990 inside the RDP session to set it up."
-
-      - name: Install Tailscale
-        shell: pwsh
-        run: |
-          $installer = "$env:TEMP\tailscale.msi"
-          Invoke-WebRequest -Uri "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi" -OutFile $installer
-          Start-Process msiexec.exe -ArgumentList "/i", "`"$installer`"", "/quiet", "/norestart" -Wait
-          Start-Service -Name Tailscale -ErrorAction SilentlyContinue
-          Start-Sleep -Seconds 5
+          $xmlDir = "C:\DevConfig"
+          New-Item -ItemType Directory -Path $xmlDir -Force | Out-Null
+          $xml = @"
+          <?xml version="1.0" encoding="utf-8"?>
+          <ServerConfig>
+            <Identity>
+              <ServerName>$($env:SERVER_NAME)</ServerName>
+              <Host>127.0.0.1</Host>
+              <Port>30120</Port>
+              <TailscaleIP>$($env:TAILSCALE_IP)</TailscaleIP>
+            </Identity>
+            <Auth>
+              <Username>$user</Username>
+              <Password mode="static">$pass</Password>
+              <AutoGeneratePassword>false</AutoGeneratePassword>
+            </Auth>
+            <TestMode>
+              <PublicListing>false</PublicListing>
+              <MaxClients>4</MaxClients>
+            </TestMode>
+          </ServerConfig>
+          "@
+          Set-Content -Path "$xmlDir\server_config.xml" -Value $xml -Encoding UTF8
 
       - name: Connect Tailscale
-        shell: pwsh
-        env:
-          TS_AUTHKEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
-        run: |
-          if ([string]::IsNullOrWhiteSpace($env:TS_AUTHKEY)) {
-            Write-Error "TAILSCALE_AUTH_KEY secret is missing."
-            exit 1
-          }
-          $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
-          & $ts up --authkey="$env:TS_AUTHKEY" --hostname="gh-win-$env:GITHUB_RUN_ID" --unattended
-          if ($LASTEXITCODE -ne 0) { Write-Error "tailscale up failed"; exit 1 }
-          $ip = $null
-          for ($i = 0; $i -lt 15 -and -not $ip; $i++) {
-            $ip = (& $ts ip -4 2>$null | Select-Object -First 1)
-            if (-not $ip) { Start-Sleep -Seconds 4 }
-          }
-          if (-not $ip) { Write-Error "No Tailscale IP"; exit 1 }
-          "TAILSCALE_IP=$ip" >> $env:GITHUB_ENV
-
-      - name: Show connection info
+        if: env.TS_AUTHKEY != ''
         shell: pwsh
         run: |
-          Write-Host "=== WINDOWS ACCESS ==="
-          Write-Host "Address:  $env:TAILSCALE_IP"
-          Write-Host "Username: $env:RDP_USER"
-          Write-Host "Password: $env:RDP_PASS_FINAL"
-          Write-Host "======================"
+          choco install tailscale -y --no-progress
+          $tsExe = "C:\Program Files\Tailscale\tailscale.exe"
+          if (-not (Test-Path $tsExe)) { $tsExe = "tailscale" }
+          & $tsExe up --authkey="$env:TS_AUTHKEY" --hostname="kemet-dev-win" --accept-dns=true
+          & $tsExe ip -4
 
-      - name: Keep alive and animate rainbow
+      - name: Prepare lightweight FXServer dev folder
         shell: pwsh
         run: |
-          Add-Type -AssemblyName System.Drawing
-          $sig = '[DllImport("user32.dll", CharSet=CharSet.Auto)] public static extern int SystemParametersInfo(int a, int b, string c, int d);'
-          $native = Add-Type -MemberDefinition $sig -Name NativeAnim -Namespace Win32 -PassThru
-          $wall = Join-Path $env:PUBLIC 'wall.jpg'
-          $w = 1920
-          $h = 1080
-          $text = 'Abdullah, FiveM programmer'
-          $subText = 'LUA  •  FIVEM  •  WEB DEVELOPER'
-          $baseColors = [System.Drawing.Color[]]@(
-            [System.Drawing.Color]::FromArgb(255, 255, 55, 85),
-            [System.Drawing.Color]::FromArgb(255, 255, 155, 20),
-            [System.Drawing.Color]::FromArgb(255, 255, 235, 40),
-            [System.Drawing.Color]::FromArgb(255, 50, 235, 130),
-            [System.Drawing.Color]::FromArgb(255, 40, 195, 255),
-            [System.Drawing.Color]::FromArgb(255, 135, 95, 255),
-            [System.Drawing.Color]::FromArgb(255, 240, 80, 255)
-          )
-          $basePos = [single[]]@(0.0, 0.17, 0.34, 0.51, 0.68, 0.85, 1.0)
+          $root = "C:\FXDev"
+          New-Item -ItemType Directory -Path "$root\server-data\resources\[local]" -Force | Out-Null
 
-          function Add-RoundedRectPath {
-            param([System.Drawing.RectangleF]$Rect, [float]$Radius)
-            $path = [System.Drawing.Drawing2D.GraphicsPath]::new()
-            $d = $Radius * 2
-            $path.AddArc($Rect.X, $Rect.Y, $d, $d, 180, 90)
-            $path.AddArc($Rect.Right - $d, $Rect.Y, $d, $d, 270, 90)
-            $path.AddArc($Rect.Right - $d, $Rect.Bottom - $d, $d, $d, 0, 90)
-            $path.AddArc($Rect.X, $Rect.Bottom - $d, $d, $d, 90, 90)
-            $path.CloseFigure()
-            return $path
+          $cfg = @"
+          endpoint_add_tcp "0.0.0.0:30120"
+          endpoint_add_udp "0.0.0.0:30120"
+          sv_maxclients 4
+          sv_hostname "$($env:SERVER_NAME)"
+          sets sv_projectName "$($env:SERVER_NAME)"
+          sets sv_projectDesc "Script testing sandbox"
+          set sv_enforceGameBuild 2699
+          sv_scriptHookAllowed 0
+          ensure mapmanager
+          ensure chat
+          ensure spawnmanager
+          ensure sessionmanager
+          ensure basic-gamemode
+          ensure hardcap
+          "@
+          if (-not [string]::IsNullOrWhiteSpace($env:FIVEM_LICENSE)) {
+            $cfg += "`nsv_licenseKey `"$($env:FIVEM_LICENSE)`""
+          }
+          Set-Content -Path "$root\server-data\server.cfg" -Value $cfg -Encoding UTF8
+
+          if (Test-Path "resources") {
+            Copy-Item -Path "resources\*" -Destination "$root\server-data\resources\[local]\" -Recurse -Force -ErrorAction SilentlyContinue
           }
 
-          $steps = 4080
-          for ($s = 1; $s -le $steps; $s++) {
-            Start-Sleep -Seconds 5
-            $shift = ($s * 0.025) % 1.0
-
-            $bmp = [System.Drawing.Bitmap]::new($w, $h)
-            $g = [System.Drawing.Graphics]::FromImage($bmp)
-            $g.SmoothingMode = 'HighQuality'
-            $g.TextRenderingHint = 'AntiAliasGridFit'
-
-            $rect = [System.Drawing.Rectangle]::new(0, 0, $w, $h)
-            $c1 = [System.Drawing.Color]::FromArgb(10, 6, 24)
-            $c2 = [System.Drawing.Color]::FromArgb(36, 14, 72)
-            $bgBrush = [System.Drawing.Drawing2D.LinearGradientBrush]::new($rect, $c1, $c2, 35.0)
-            $g.FillRectangle($bgBrush, $rect)
-
-            $glowPath1 = [System.Drawing.Drawing2D.GraphicsPath]::new()
-            $glowPath1.AddEllipse(-200, -150, 900, 900)
-            $pgb1 = [System.Drawing.Drawing2D.PathGradientBrush]::new($glowPath1)
-            $pgb1.CenterColor = [System.Drawing.Color]::FromArgb(85, 130, 50, 255)
-            $pgb1.SurroundColors = [System.Drawing.Color[]]@([System.Drawing.Color]::Transparent)
-            $g.FillPath($pgb1, $glowPath1)
-
-            $glowPath2 = [System.Drawing.Drawing2D.GraphicsPath]::new()
-            $glowPath2.AddEllipse($w - 750, $h - 650, 950, 950)
-            $pgb2 = [System.Drawing.Drawing2D.PathGradientBrush]::new($glowPath2)
-            $pgb2.CenterColor = [System.Drawing.Color]::FromArgb(75, 0, 190, 255)
-            $pgb2.SurroundColors = [System.Drawing.Color[]]@([System.Drawing.Color]::Transparent)
-            $g.FillPath($pgb2, $glowPath2)
-
-            $gridPen = [System.Drawing.Pen]::new([System.Drawing.Color]::FromArgb(16, 255, 255, 255), 1)
-            for ($gx = 0; $gx -lt $w; $gx += 60) { $g.DrawLine($gridPen, $gx, 0, $gx, $h) }
-            for ($gy = 0; $gy -lt $h; $gy += 60) { $g.DrawLine($gridPen, 0, $gy, $w, $gy) }
-
-            $cardRect = [System.Drawing.RectangleF]::new(240, 355, 1440, 340)
-            $cardPath = Add-RoundedRectPath -Rect $cardRect -Radius 34
-            $cardFill = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(135, 16, 12, 34))
-            $g.FillPath($cardFill, $cardPath)
-
-            $borderBrush = [System.Drawing.Drawing2D.LinearGradientBrush]::new(
-              [System.Drawing.PointF]::new($cardRect.Left, $cardRect.Top),
-              [System.Drawing.PointF]::new($cardRect.Right, $cardRect.Bottom),
-              [System.Drawing.Color]::Cyan,
-              [System.Drawing.Color]::Magenta
-            )
-            $pairs = for ($k = 0; $k -lt 7; $k++) {
-              $val = ($basePos[$k] + $shift) % 1.0
-              [PSCustomObject]@{ Pos = [single]$val; Col = $baseColors[$k] }
-            }
-            $sorted = $pairs | Sort-Object Pos
-            $blend = [System.Drawing.Drawing2D.ColorBlend]::new(9)
-            $cols = New-Object 'System.Drawing.Color[]' 9
-            $poss = New-Object 'single[]' 9
-            $cols[0] = ($sorted[-1]).Col; $poss[0] = [single]0.0
-            for ($k = 0; $k -lt 7; $k++) {
-              $cols[$k + 1] = $sorted[$k].Col
-              $poss[$k + 1] = [single][Math]::Min([Math]::Max($sorted[$k].Pos, 0.001), 0.999)
-            }
-            $cols[8] = ($sorted[0]).Col; $poss[8] = [single]1.0
-            $blend.Colors = $cols
-            $blend.Positions = $poss
-            $borderBrush.InterpolationColors = $blend
-
-            $borderPen = [System.Drawing.Pen]::new($borderBrush, 3.5)
-            $g.DrawPath($borderPen, $cardPath)
-
-            $font = [System.Drawing.Font]::new('Segoe UI', 76, ([System.Drawing.FontStyle]::Bold))
-            $sf = [System.Drawing.StringFormat]::new()
-            $sf.Alignment = 'Center'
-            $sf.LineAlignment = 'Center'
-            $titleBox = [System.Drawing.RectangleF]::new(240, 385, 1440, 180)
-            $shadowBox = [System.Drawing.RectangleF]::new(240, 391, 1440, 180)
-            $shadowBrush = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(180, 5, 2, 15))
-
-            $g.DrawString($text, $font, $shadowBrush, $shadowBox, $sf)
-            $g.DrawString($text, $font, $borderBrush, $titleBox, $sf)
-
-            $subFont = [System.Drawing.Font]::new('Segoe UI Semibold', 22, ([System.Drawing.FontStyle]::Bold))
-            $subBrush = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(215, 210, 220, 255))
-            $subBox = [System.Drawing.RectangleF]::new(240, 565, 1440, 75)
-            $g.DrawString($subText, $subFont, $subBrush, $subBox, $sf)
-
-            $bmp.Save($wall, [System.Drawing.Imaging.ImageFormat]::Jpeg)
-
-            $subBrush.Dispose(); $subFont.Dispose(); $shadowBrush.Dispose(); $font.Dispose()
-            $borderPen.Dispose(); $borderBrush.Dispose(); $cardFill.Dispose(); $cardPath.Dispose()
-            $gridPen.Dispose(); $pgb2.Dispose(); $glowPath2.Dispose(); $pgb1.Dispose(); $glowPath1.Dispose()
-            $bgBrush.Dispose(); $g.Dispose(); $bmp.Dispose()
-
-            $native::SystemParametersInfo(20, 0, $wall, 3) | Out-Null
+      - name: Keep runner alive for RDP/Tailscale testing
+        shell: pwsh
+        run: |
+          Write-Host "Runner ready. Tailscale IP:"
+          tailscale ip -4 2>$null
+          for ($i = 0; $i -lt 340; $i++) {
+            Start-Sleep -Seconds 60
           }
