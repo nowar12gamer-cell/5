@@ -1,140 +1,164 @@
-name: windows-remote-fivem-dev
+name: kemet-fivem-auto-dev
 
 on:
   workflow_dispatch:
-    inputs:
-      server_name:
-        description: 'اسم سيرفر التجربة'
-        required: true
-        default: 'KemetRP-Dev-Test'
-      rdp_user:
-        description: 'اسم مستخدم RDP'
-        required: true
-        default: 'runneradmin'
-      rdp_password:
-        description: 'كلمة مرور ثابتة (اختياري - يفضل Secrets)'
-        required: false
-        default: ''
-      tailscale_ip:
-        description: 'IP التيلسكيل المرجعي'
-        required: true
-        default: '100.64.0.10'
-      fivem_license:
-        description: 'مفتاح FiveM للتجربة (اختياري)'
-        required: false
-        default: ''
 
 permissions:
   contents: read
 
 jobs:
-  dev-environment:
-    runs-on: windows-2022
+  auto-fivem-env:
+    runs-on: windows-latest
     timeout-minutes: 360
 
     env:
-      RDP_USER: ${{ inputs.rdp_user }}
-      RDP_PASS: ${{ secrets.RDP_PASSWORD || inputs.rdp_password }}
+      RDP_USER: 'Oreoto52'
+      RDP_PASS: 'KemetDev@2026!'
       TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}
-      SERVER_NAME: ${{ inputs.server_name }}
-      TAILSCALE_IP: ${{ inputs.tailscale_ip }}
-      FIVEM_LICENSE: ${{ secrets.FIVEM_LICENSE || inputs.fivem_license }}
+      FIVEM_LICENSE: ${{ secrets.FIVEM_LICENSE }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Configure RDP user & enable Remote Desktop
+      - name: Setup RDP & Dark Theme
         shell: pwsh
         run: |
-          $user = $env:RDP_USER
-          $pass = $env:RDP_PASS
-          if ([string]::IsNullOrWhiteSpace($pass)) {
-            throw "RDP password is empty. Set secrets.RDP_PASSWORD or workflow input rdp_password."
-          }
-
-          $secure = ConvertTo-SecureString $pass -AsPlainText -Force
-          $existing = Get-LocalUser -Name $user -ErrorAction SilentlyContinue
-          if (-not $existing) {
-            New-LocalUser -Name $user -Password $secure -PasswordNeverExpires -UserMayNotChangePassword
+          $secure = ConvertTo-SecureString $env:RDP_PASS -AsPlainText -Force
+          if (-not (Get-LocalUser -Name $env:RDP_USER -ErrorAction SilentlyContinue)) {
+            New-LocalUser -Name $env:RDP_USER -Password $secure -PasswordNeverExpires -UserMayNotChangePassword
           } else {
-            Set-LocalUser -Name $user -Password $secure
+            Set-LocalUser -Name $env:RDP_USER -Password $secure
           }
-          Add-LocalGroupMember -Group "Administrators" -Member $user -ErrorAction SilentlyContinue
+          Add-LocalGroupMember -Group "Administrators" -Member $env:RDP_USER -ErrorAction SilentlyContinue
 
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0
           Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
+          New-NetFirewallRule -DisplayName "FiveM-FXServer" -Direction Inbound -Protocol TCP -LocalPort 30120,40120 -Action Allow -ErrorAction SilentlyContinue
+          New-NetFirewallRule -DisplayName "FiveM-FXServer-UDP" -Direction Inbound -Protocol UDP -LocalPort 30120 -Action Allow -ErrorAction SilentlyContinue
 
-          $xmlDir = "C:\DevConfig"
-          New-Item -ItemType Directory -Path $xmlDir -Force | Out-Null
-          $xml = @"
-          <?xml version="1.0" encoding="utf-8"?>
-          <ServerConfig>
-            <Identity>
-              <ServerName>$($env:SERVER_NAME)</ServerName>
-              <Host>127.0.0.1</Host>
-              <Port>30120</Port>
-              <TailscaleIP>$($env:TAILSCALE_IP)</TailscaleIP>
-            </Identity>
-            <Auth>
-              <Username>$user</Username>
-              <Password mode="static">$pass</Password>
-              <AutoGeneratePassword>false</AutoGeneratePassword>
-            </Auth>
-            <TestMode>
-              <PublicListing>false</PublicListing>
-              <MaxClients>4</MaxClients>
-            </TestMode>
-          </ServerConfig>
-          "@
-          Set-Content -Path "$xmlDir\server_config.xml" -Value $xml -Encoding UTF8
+          New-Item -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize" -Force | Out-Null
+          Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize" -Name "AppsUseLightTheme" -Value 0
+          Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize" -Name "SystemUsesLightTheme" -Value 0
 
-      - name: Connect Tailscale
-        if: env.TS_AUTHKEY != ''
+      - name: Connect Tailscale & Auto-Detect IP
         shell: pwsh
         run: |
           choco install tailscale -y --no-progress
-          $tsExe = "C:\Program Files\Tailscale\tailscale.exe"
-          if (-not (Test-Path $tsExe)) { $tsExe = "tailscale" }
-          & $tsExe up --authkey="$env:TS_AUTHKEY" --hostname="kemet-dev-win" --accept-dns=true
-          & $tsExe ip -4
+          $tsDir = "C:\Program Files\Tailscale"
+          $tsExe = "$tsDir\tailscale.exe"
+          $env:Path += ";$tsDir"
+          [Environment]::SetEnvironmentVariable("Path", $env:Path, [EnvironmentVariableTarget]::Machine)
 
-      - name: Prepare lightweight FXServer dev folder
+          if ([string]::IsNullOrWhiteSpace($env:TS_AUTHKEY)) {
+            throw "TS_AUTHKEY is missing in GitHub Secrets."
+          }
+
+          & $tsExe up --authkey="$env:TS_AUTHKEY" --hostname="kemet-fivem-dev" --accept-dns=true
+          Start-Sleep -Seconds 4
+          $tsIP = (& $tsExe ip -4).Trim()
+          "TS_IP=$tsIP" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+          Write-Host "=========================================="
+          Write-Host "Tailscale IP (Auto): $tsIP"
+          Write-Host "RDP User: $env:RDP_USER"
+          Write-Host "RDP Pass: $env:RDP_PASS"
+          Write-Host "txAdmin URL: http://$($tsIP):40120"
+          Write-Host "=========================================="
+
+      - name: Download FXServer, Server-Data & Dev Libraries
         shell: pwsh
         run: |
           $root = "C:\FXDev"
-          New-Item -ItemType Directory -Path "$root\server-data\resources\[local]" -Force | Out-Null
+          $serverDir = "$root\server"
+          $dataDir = "$root\server-data"
+          New-Item -ItemType Directory -Path $serverDir, "$dataDir\resources\[local]", "$dataDir\resources\[ox]" -Force | Out-Null
+
+          $artifactsUrl = "https://runtime.fivem.net/artifacts/fivem/build_server_windows/master/"
+          $page = Invoke-WebRequest -Uri $artifactsUrl -UseBasicParsing
+          $latestLink = ($page.Links | Where-Object { $_.href -match "server\.7z$" } | Select-Object -First 1).href
+          if ($latestLink -notmatch "^http") {
+            $latestLink = $artifactsUrl + $latestLink.TrimStart('./')
+          }
+
+          Invoke-WebRequest -Uri $latestLink -OutFile "$root\server.7z"
+          7z x "$root\server.7z" -o"$serverDir" -y | Out-Null
+          Remove-Item "$root\server.7z" -Force
+
+          git clone --depth 1 https://github.com/citizenfx/cfx-server-data.git "$root\tmp-data"
+          Copy-Item -Path "$root\tmp-data\resources\*" -Destination "$dataDir\resources\" -Recurse -Force
+          Remove-Item "$root\tmp-data" -Recurse -Force
+
+          $oxLibRelease = Invoke-RestMethod -Uri "https://api.github.com/repos/overextended/ox_lib/releases/latest"
+          $oxLibAsset = $oxLibRelease.assets | Where-Object { $_.name -eq "ox_lib.zip" } | Select-Object -First 1
+          if ($oxLibAsset) {
+            Invoke-WebRequest -Uri $oxLibAsset.browser_download_url -OutFile "$root\ox_lib.zip"
+            Expand-Archive -Path "$root\ox_lib.zip" -DestinationPath "$dataDir\resources\[ox]" -Force
+            Remove-Item "$root\ox_lib.zip" -Force
+          }
+
+          $oxMysqlRelease = Invoke-RestMethod -Uri "https://api.github.com/repos/overextended/oxmysql/releases/latest"
+          $oxMysqlAsset = $oxMysqlRelease.assets | Where-Object { $_.name -eq "oxmysql.zip" } | Select-Object -First 1
+          if ($oxMysqlAsset) {
+            Invoke-WebRequest -Uri $oxMysqlAsset.browser_download_url -OutFile "$root\oxmysql.zip"
+            Expand-Archive -Path "$root\oxmysql.zip" -DestinationPath "$dataDir\resources\[ox]" -Force
+            Remove-Item "$root\oxmysql.zip" -Force
+          }
+
+          if (Test-Path "resources") {
+            Copy-Item -Path "resources\*" -Destination "$dataDir\resources\[local]\" -Recurse -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Generate server.cfg & Auto-Start FXServer
+        shell: pwsh
+        run: |
+          $root = "C:\FXDev"
+          $dataDir = "$root\server-data"
+          $licenseLine = ""
+          if (-not [string]::IsNullOrWhiteSpace($env:FIVEM_LICENSE)) {
+            $licenseLine = "sv_licenseKey `"$($env:FIVEM_LICENSE)`""
+          }
 
           $cfg = @"
           endpoint_add_tcp "0.0.0.0:30120"
           endpoint_add_udp "0.0.0.0:30120"
           sv_maxclients 4
-          sv_hostname "$($env:SERVER_NAME)"
-          sets sv_projectName "$($env:SERVER_NAME)"
-          sets sv_projectDesc "Script testing sandbox"
+          sv_hostname "KemetRP-Dev-Sandbox"
+          sets sv_projectName "KemetRP-Dev"
+          sets sv_projectDesc "Auto Dev Environment"
           set sv_enforceGameBuild 2699
           sv_scriptHookAllowed 0
+          sv_master1 ""
+
           ensure mapmanager
           ensure chat
           ensure spawnmanager
           ensure sessionmanager
           ensure basic-gamemode
           ensure hardcap
+          ensure ox_lib
+
+          $licenseLine
           "@
-          if (-not [string]::IsNullOrWhiteSpace($env:FIVEM_LICENSE)) {
-            $cfg += "`nsv_licenseKey `"$($env:FIVEM_LICENSE)`""
-          }
-          Set-Content -Path "$root\server-data\server.cfg" -Value $cfg -Encoding UTF8
+          Set-Content -Path "$dataDir\server.cfg" -Value $cfg -Encoding UTF8
 
-          if (Test-Path "resources") {
-            Copy-Item -Path "resources\*" -Destination "$root\server-data\resources\[local]\" -Recurse -Force -ErrorAction SilentlyContinue
-          }
+          $startBat = @"
+          @echo off
+          cd /d C:\FXDev\server-data
+          start "FXServer" C:\FXDev\server\FXServer.exe +exec server.cfg
+          "@
+          Set-Content -Path "$root\Start-FXServer.bat" -Value $startBat -Encoding ASCII
 
-      - name: Keep runner alive for RDP/Tailscale testing
+          $desktop = "C:\Users\$($env:RDP_USER)\Desktop"
+          New-Item -ItemType Directory -Path $desktop -Force | Out-Null
+          Copy-Item "$root\Start-FXServer.bat" "$desktop\Start-FXServer.bat" -Force
+
+          Start-Process -FilePath "$root\server\FXServer.exe" -ArgumentList "+exec", "server.cfg" -WorkingDirectory $dataDir
+
+      - name: Keep Environment Running
         shell: pwsh
         run: |
-          Write-Host "Runner ready. Tailscale IP:"
-          tailscale ip -4 2>$null
+          Write-Host "FXServer is running on Tailscale IP: $env:TS_IP:30120"
           for ($i = 0; $i -lt 340; $i++) {
             Start-Sleep -Seconds 60
           }
