@@ -1,4 +1,3 @@
-
 name: Kemet RP - FiveM Auto Dev
 
 on:
@@ -18,7 +17,8 @@ jobs:
 
     env:
       RDP_USER: KemetAdmin
-      RDP_PASS: "Kemet!RDP_7xQ#29vL"
+      # الأفضل تضيف Secret باسم RDP_PASS وتشيل الباسورد الافتراضي من هنا
+      RDP_PASS: ${{ secrets.RDP_PASS || 'Kemet!RDP_7xQ#29vL' }}
       TS_AUTHKEY: ${{ secrets.TS_WK || secrets.TS_AUTHKEY || secrets.TAILSCALE_AUTHKEY }}
       FIVEM_LICENSE: ${{ secrets.FIVEM_LICENSE }}
 
@@ -38,6 +38,49 @@ jobs:
           if ([string]::IsNullOrWhiteSpace($env:FIVEM_LICENSE)) {
             throw "Missing FIVEM_LICENSE GitHub Secret."
           }
+
+      - name: Free Up Disk Space
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Continue"
+
+          $before = (Get-PSDrive C).Free / 1GB
+          Write-Host ("Free before: {0:N1} GB" -f $before)
+
+          $targets = @(
+            "C:\Android",
+            "C:\Program Files (x86)\Android",
+            "C:\Program Files (x86)\Microsoft Visual Studio",
+            "C:\Program Files\Microsoft Visual Studio",
+            "C:\Program Files\Microsoft SQL Server",
+            "C:\Program Files\Azure Cosmos DB Emulator",
+            "C:\Program Files\MongoDB",
+            "C:\Program Files\LLVM",
+            "C:\Program Files\Java",
+            "C:\hostedtoolcache",
+            "C:\Strawberry",
+            "C:\Julia",
+            "C:\Miniconda",
+            "C:\mingw64",
+            "C:\selenium",
+            "C:\Users\runneradmin\.rustup",
+            "C:\Users\runneradmin\.cargo",
+            "C:\Users\runneradmin\.dotnet"
+          )
+
+          foreach ($t in $targets) {
+            if (Test-Path -LiteralPath $t) {
+              Write-Host "Deleting $t"
+              & cmd.exe /c rd /s /q "$t" 2>$null
+            }
+          }
+
+          if (Get-Command docker -ErrorAction SilentlyContinue) {
+            docker system prune -af 2>$null
+          }
+
+          $after = (Get-PSDrive C).Free / 1GB
+          Write-Host ("Free after: {0:N1} GB" -f $after)
 
       - name: Configure Windows and RDP
         shell: pwsh
@@ -138,6 +181,65 @@ jobs:
           Write-Host "Tailscale IP: $tsIP"
           Write-Host "RDP Username: $env:RDP_USER"
           Write-Host "txAdmin: http://$tsIP:40120"
+
+      - name: Install Steam
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          choco install steam-client -y --no-progress
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Steam installation failed."
+          }
+
+          # اختصار على الديسكتوب لتنزيل GTA V (AppID 271590)
+          $shortcut = @"
+          [InternetShortcut]
+          URL=steam://install/271590
+          "@
+          $shortcut = ($shortcut -split "`r?`n" | ForEach-Object { $_.TrimStart() }) -join "`r`n"
+
+          Set-Content "C:\Users\Public\Desktop\Install GTA V.url" -Value $shortcut -Encoding ASCII
+
+          Write-Host "Steam installed. Open RDP, log in to Steam, then click 'Install GTA V'."
+
+      - name: Install VS Code and Extensions
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Continue"
+
+          choco install vscode git -y --no-progress
+
+          $codeCmd = "C:\Program Files\Microsoft VS Code\bin\code.cmd"
+
+          if (-not (Test-Path $codeCmd)) {
+            throw "VS Code installation failed."
+          }
+
+          # الإضافات بتتثبت لمستخدم الـ RDP مش لمستخدم الـ runner
+          $extDir = "C:\Users\$($env:RDP_USER)\.vscode\extensions"
+          New-Item -ItemType Directory -Force -Path $extDir | Out-Null
+
+          $extensions = @(
+            "sumneko.lua",
+            "overextended.cfxlua-vscode",
+            "dbaeumer.vscode-eslint",
+            "esbenp.prettier-vscode"
+          )
+
+          foreach ($ext in $extensions) {
+            & $codeCmd --install-extension $ext --extensions-dir $extDir --force
+          }
+
+          # اختصار VS Code على الديسكتوب بيفتح فولدر السيرفر
+          $wsh = New-Object -ComObject WScript.Shell
+          $lnk = $wsh.CreateShortcut("C:\Users\Public\Desktop\Kemet VS Code.lnk")
+          $lnk.TargetPath = "C:\Program Files\Microsoft VS Code\Code.exe"
+          $lnk.Arguments = '"C:\FXDev\server-data"'
+          $lnk.Save()
+
+          Write-Host "VS Code installed."
 
       - name: Download FXServer
         shell: pwsh
@@ -276,6 +378,102 @@ jobs:
 
           Write-Host "Development libraries downloaded."
 
+      - name: Create Starter Scripts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $res = "C:\FXDev\server-data\resources\[local]\kemet_core"
+          New-Item -ItemType Directory -Force -Path "$res\client","$res\server" | Out-Null
+
+          $manifest = @'
+          fx_version 'cerulean'
+          game 'gta5'
+          lua54 'yes'
+
+          author 'Kemet RP'
+          description 'Kemet RP starter resource'
+          version '0.1.0'
+
+          shared_scripts {
+              '@ox_lib/init.lua',
+              'config.lua'
+          }
+
+          client_scripts {
+              'client/main.lua'
+          }
+
+          server_scripts {
+              'server/main.lua'
+          }
+          '@
+
+          $config = @'
+          Config = {}
+
+          Config.WelcomeMessage = 'Welcome to Kemet RP'
+          Config.DefaultVehicle = 'adder'
+          '@
+
+          $client = @'
+          -- /car [model]  -> spawn a vehicle
+          RegisterCommand('car', function(_, args)
+              local model = args[1] or Config.DefaultVehicle
+              local hash = joaat(model)
+
+              if not IsModelInCdimage(hash) then
+                  lib.notify({ title = 'Kemet', description = 'Invalid model: ' .. model, type = 'error' })
+                  return
+              end
+
+              lib.requestModel(hash)
+
+              local ped = PlayerPedId()
+              local coords = GetEntityCoords(ped)
+              local heading = GetEntityHeading(ped)
+              local veh = CreateVehicle(hash, coords.x, coords.y, coords.z, heading, true, false)
+
+              SetPedIntoVehicle(ped, veh, -1)
+              SetModelAsNoLongerNeeded(hash)
+          end, false)
+
+          -- /coords -> print your position (F8 console)
+          RegisterCommand('coords', function()
+              local c = GetEntityCoords(PlayerPedId())
+              local h = GetEntityHeading(PlayerPedId())
+              print(('vector4(%.2f, %.2f, %.2f, %.2f)'):format(c.x, c.y, c.z, h))
+              lib.notify({ title = 'Kemet', description = 'Coords printed in F8 console', type = 'inform' })
+          end, false)
+
+          -- /dv -> delete current vehicle
+          RegisterCommand('dv', function()
+              local veh = GetVehiclePedIsIn(PlayerPedId(), false)
+              if veh ~= 0 then
+                  DeleteEntity(veh)
+              end
+          end, false)
+          '@
+
+          $server = @'
+          AddEventHandler('playerJoining', function()
+              print(('[kemet_core] Player joining: %s'):format(GetPlayerName(source)))
+          end)
+
+          RegisterNetEvent('kemet_core:server:hello', function()
+              TriggerClientEvent('chat:addMessage', source, { args = { 'Kemet', Config.WelcomeMessage } })
+          end)
+
+          print('[kemet_core] started')
+          '@
+
+          Set-Content "$res\fxmanifest.lua" -Value $manifest -Encoding UTF8
+          Set-Content "$res\config.lua" -Value $config -Encoding UTF8
+          Set-Content "$res\client\main.lua" -Value $client -Encoding UTF8
+          Set-Content "$res\server\main.lua" -Value $server -Encoding UTF8
+
+          Write-Host "kemet_core starter resource created."
+
       - name: Generate Server Configuration
         shell: pwsh
         run: |
@@ -313,6 +511,7 @@ jobs:
           ensure hardcap
 
           $oxEnsure
+          ensure kemet_core
 
           sv_licenseKey "$($env:FIVEM_LICENSE)"
           "@
