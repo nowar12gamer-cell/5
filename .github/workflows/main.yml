@@ -385,6 +385,7 @@ jobs:
 
           $res = "C:\FXDev\server-data\resources\[local]\kemet_core"
           New-Item -ItemType Directory -Force -Path "$res\client","$res\server" | Out-Null
+          if (-not (Test-Path -LiteralPath "$res\server")) { throw "Could not create $res" }
 
           $manifest = @'
           fx_version 'cerulean'
@@ -467,10 +468,10 @@ jobs:
           print('[kemet_core] started')
           '@
 
-          Set-Content "$res\fxmanifest.lua" -Value $manifest -Encoding UTF8
-          Set-Content "$res\config.lua" -Value $config -Encoding UTF8
-          Set-Content "$res\client\main.lua" -Value $client -Encoding UTF8
-          Set-Content "$res\server\main.lua" -Value $server -Encoding UTF8
+          Set-Content -LiteralPath "$res\fxmanifest.lua" -Value $manifest -Encoding UTF8
+          Set-Content -LiteralPath "$res\config.lua" -Value $config -Encoding UTF8
+          Set-Content -LiteralPath "$res\client\main.lua" -Value $client -Encoding UTF8
+          Set-Content -LiteralPath "$res\server\main.lua" -Value $server -Encoding UTF8
 
           Write-Host "kemet_core starter resource created."
 
