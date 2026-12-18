@@ -82,6 +82,45 @@ jobs:
           $after = (Get-PSDrive C).Free / 1GB
           Write-Host ("Free after: {0:N1} GB" -f $after)
 
+      - name: Deep Clean
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Continue"
+
+          $before = (Get-PSDrive C).Free / 1GB
+          Write-Host ("Free before deep clean: {0:N1} GB" -f $before)
+
+          $targets = @(
+            "C:\Program Files (x86)\Windows Kits",
+            "C:\Program Files (x86)\Microsoft SDKs",
+            "C:\Program Files\Microsoft SDKs",
+            "C:\Program Files\PostgreSQL",
+            "C:\Program Files\MySQL",
+            "C:\Program Files\Amazon",
+            "C:\Program Files\Google\Cloud SDK",
+            "C:\ProgramData\Package Cache",
+            "C:\ProgramData\Microsoft\VisualStudio",
+            "C:\ProgramData\docker",
+            "C:\Windows\SoftwareDistribution\Download",
+            "C:\Windows\Temp",
+            "C:\Users\runneradmin\AppData\Local\Temp"
+          )
+
+          foreach ($t in $targets) {
+            if (Test-Path -LiteralPath $t) {
+              Write-Host "Deleting $t"
+              & cmd.exe /c rd /s /q "$t" 2>$null
+            }
+          }
+
+          Dism.exe /Online /Cleanup-Image /StartComponentCleanup /ResetBase
+
+          $after = (Get-PSDrive C).Free / 1GB
+          Write-Host ("Free after deep clean: {0:N1} GB" -f $after)
+
+          $d = Get-PSDrive D -ErrorAction SilentlyContinue
+          if ($d) { Write-Host ("Free on D: {0:N1} GB" -f ($d.Free / 1GB)) }
+
       - name: Configure Windows and RDP
         shell: pwsh
         run: |
