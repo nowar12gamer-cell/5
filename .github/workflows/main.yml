@@ -14,8 +14,8 @@ jobs:
     env:
       RDP_USER: 'Oreoto52'
       RDP_PASS: 'KemetDev@2026!'
-      TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}
-      FIVEM_LICENSE: ${{ secrets.FIVEM_LICENSE }}
+      TS_AUTHKEY: ${{ secrets.TS_AUTHKEY || secrets.TAILSCALE_AUTHKEY || secrets.TAILSCALE_KEY || secrets.TS_KEY || vars.TS_AUTHKEY }}
+      FIVEM_LICENSE: ${{ secrets.FIVEM_LICENSE || secrets.FIVEM_KEY || vars.FIVEM_LICENSE }}
 
     steps:
       - name: Checkout repository
@@ -47,8 +47,10 @@ jobs:
           choco install tailscale -y --no-progress
           $tsDir = "C:\Program Files\Tailscale"
           $tsExe = "$tsDir\tailscale.exe"
-          $env:Path += ";$tsDir"
-          [Environment]::SetEnvironmentVariable("Path", $env:Path, [EnvironmentVariableTarget]::Machine)
+          if (Test-Path $tsDir) {
+            $env:Path += ";$tsDir"
+            [Environment]::SetEnvironmentVariable("Path", $env:Path, [EnvironmentVariableTarget]::Machine)
+          }
 
           if ([string]::IsNullOrWhiteSpace($env:TS_AUTHKEY)) {
             throw "TS_AUTHKEY is missing in GitHub Secrets."
@@ -72,7 +74,12 @@ jobs:
           $root = "C:\FXDev"
           $serverDir = "$root\server"
           $dataDir = "$root\server-data"
-          New-Item -ItemType Directory -Path $serverDir, "$dataDir\resources\[local]", "$dataDir\resources\[ox]" -Force | Out-Null
+          $localDir = "$dataDir\resources\[local]"
+          $oxDir = "$dataDir\resources\[ox]"
+
+          New-Item -ItemType Directory -LiteralPath $serverDir -Force | Out-Null
+          New-Item -ItemType Directory -LiteralPath $localDir -Force | Out-Null
+          New-Item -ItemType Directory -LiteralPath $oxDir -Force | Out-Null
 
           $artifactsUrl = "https://runtime.fivem.net/artifacts/fivem/build_server_windows/master/"
           $page = Invoke-WebRequest -Uri $artifactsUrl -UseBasicParsing
@@ -93,7 +100,7 @@ jobs:
           $oxLibAsset = $oxLibRelease.assets | Where-Object { $_.name -eq "ox_lib.zip" } | Select-Object -First 1
           if ($oxLibAsset) {
             Invoke-WebRequest -Uri $oxLibAsset.browser_download_url -OutFile "$root\ox_lib.zip"
-            Expand-Archive -Path "$root\ox_lib.zip" -DestinationPath "$dataDir\resources\[ox]" -Force
+            7z x "$root\ox_lib.zip" -o"$oxDir" -y | Out-Null
             Remove-Item "$root\ox_lib.zip" -Force
           }
 
@@ -101,12 +108,12 @@ jobs:
           $oxMysqlAsset = $oxMysqlRelease.assets | Where-Object { $_.name -eq "oxmysql.zip" } | Select-Object -First 1
           if ($oxMysqlAsset) {
             Invoke-WebRequest -Uri $oxMysqlAsset.browser_download_url -OutFile "$root\oxmysql.zip"
-            Expand-Archive -Path "$root\oxmysql.zip" -DestinationPath "$dataDir\resources\[ox]" -Force
+            7z x "$root\oxmysql.zip" -o"$oxDir" -y | Out-Null
             Remove-Item "$root\oxmysql.zip" -Force
           }
 
           if (Test-Path "resources") {
-            Copy-Item -Path "resources\*" -Destination "$dataDir\resources\[local]\" -Recurse -Force -ErrorAction SilentlyContinue
+            Get-ChildItem -Path "resources" | Copy-Item -LiteralPath $localDir -Recurse -Force -ErrorAction SilentlyContinue
           }
 
       - name: Generate server.cfg & Auto-Start FXServer
@@ -150,8 +157,8 @@ jobs:
           Set-Content -Path "$root\Start-FXServer.bat" -Value $startBat -Encoding ASCII
 
           $desktop = "C:\Users\$($env:RDP_USER)\Desktop"
-          New-Item -ItemType Directory -Path $desktop -Force | Out-Null
-          Copy-Item "$root\Start-FXServer.bat" "$desktop\Start-FXServer.bat" -Force
+          New-Item -ItemType Directory -LiteralPath $desktop -Force | Out-Null
+          Copy-Item -LiteralPath "$root\Start-FXServer.bat" -Destination "$desktop\Start-FXServer.bat" -Force
 
           Start-Process -FilePath "$root\server\FXServer.exe" -ArgumentList "+exec", "server.cfg" -WorkingDirectory $dataDir
 
