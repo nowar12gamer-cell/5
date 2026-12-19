@@ -1,5 +1,5 @@
 
-name: Kemet RP - Roblox Auto Dev
+name: Kemet RP - StarDesk Roblox PC
 
 on:
   workflow_dispatch:
@@ -8,11 +8,11 @@ permissions:
   contents: read
 
 concurrency:
-  group: kemet-roblox-dev
+  group: kemet-stardesk
   cancel-in-progress: true
 
 jobs:
-  roblox-dev:
+  windows-pc:
     runs-on: windows-latest
     timeout-minutes: 350
 
@@ -25,194 +25,154 @@ jobs:
       - name: Validate Secrets
         shell: pwsh
         run: |
-          $ErrorActionPreference = "Stop"
-
-          if (!$env:TS_AUTHKEY) {
-            throw "Missing Tailscale Secret."
-          }
-
           if (!$env:RDP_PASS) {
-            throw "Missing RDP_PASS Secret."
+            throw "Missing RDP_PASS Secret"
+          }
+          if (!$env:TS_AUTHKEY) {
+            throw "Missing Tailscale Secret"
           }
 
-      - name: Configure RDP
+      - name: Configure Windows RDP
         shell: pwsh
         run: |
-          $ErrorActionPreference = "Stop"
-
           $secure = ConvertTo-SecureString $env:RDP_PASS -AsPlainText -Force
 
           if (!(Get-LocalUser -Name $env:RDP_USER -ErrorAction SilentlyContinue)) {
-            New-LocalUser -Name $env:RDP_USER `
-              -Password $secure `
-              -PasswordNeverExpires | Out-Null
+            New-LocalUser -Name $env:RDP_USER -Password $secure -PasswordNeverExpires | Out-Null
           } else {
             Set-LocalUser -Name $env:RDP_USER -Password $secure
           }
 
-          Add-LocalGroupMember -Group Administrators `
-            -Member $env:RDP_USER -ErrorAction SilentlyContinue
+          Add-LocalGroupMember Administrators $env:RDP_USER -ErrorAction SilentlyContinue
 
           Set-ItemProperty `
-            -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+            'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
             -Name fDenyTSConnections -Value 0
 
           Set-Service TermService -StartupType Automatic
           Start-Service TermService
 
-          Enable-NetFirewallRule -DisplayGroup "Remote Desktop" `
-            -ErrorAction SilentlyContinue
-
-          Write-Host "RDP configured."
+          Enable-NetFirewallRule -DisplayGroup "Remote Desktop" -ErrorAction SilentlyContinue
 
       - name: Install Tailscale
         shell: pwsh
         run: |
-          $ErrorActionPreference = "Stop"
-
           choco install tailscale -y --no-progress
 
           $ts = "C:\Program Files\Tailscale\tailscale.exe"
 
-          if (!(Test-Path $ts)) {
-            throw "Tailscale not installed."
-          }
-
           Start-Service Tailscale
 
-          & $ts up `
-            "--authkey=$env:TS_AUTHKEY" `
-            --hostname="kemet-roblox-dev" `
-            --accept-dns=true `
-            --reset
+          & $ts up "--authkey=$env:TS_AUTHKEY" --hostname="kemet-stardesk-roblox" --accept-dns=true --reset
 
           if ($LASTEXITCODE -ne 0) {
-            throw "Tailscale connection failed."
+            throw "Tailscale connection failed"
           }
 
-          $ip = $null
-
-          for ($i = 0; $i -lt 30; $i++) {
-            Start-Sleep 2
-            $result = & $ts ip -4 2>$null
-
-            if ($result) {
-              $ip = "$($result | Select-Object -First 1)".Trim()
-              break
-            }
-          }
-
-          if (!$ip) {
-            throw "Tailscale IP unavailable."
-          }
+          $ip = & $ts ip -4 | Select-Object -First 1
 
           "TS_IP=$ip" | Out-File $env:GITHUB_ENV -Append
 
           Write-Host "Tailscale IP: $ip"
 
-      - name: Install Roblox Player
+      - name: Install Roblox
         shell: pwsh
         run: |
-          $ErrorActionPreference = "Stop"
+          $url = "https://setup.rbxcdn.com/RobloxPlayerInstaller.exe"
+          $file = "$env:TEMP\RobloxPlayerInstaller.exe"
 
-          $installer = "$env:TEMP\RobloxPlayerInstaller.exe"
+          Invoke-WebRequest $url -OutFile $file
 
-          Invoke-WebRequest `
-            -Uri "https://setup.rbxcdn.com/RobloxPlayerInstaller.exe" `
-            -OutFile $installer
+          $desktop = "C:\Users\Public\Desktop"
+          New-Item -ItemType Directory -Force $desktop | Out-Null
 
-          if (!(Test-Path $installer)) {
-            throw "Roblox installer download failed."
-          }
+          Copy-Item $file "$desktop\RobloxPlayerInstaller.exe" -Force
 
-          Start-Process -FilePath $installer -Wait
-
-          Write-Host "Roblox Player installer launched."
+          Write-Host "Roblox installer downloaded."
 
       - name: Install Roblox Studio
         shell: pwsh
         run: |
-          $ErrorActionPreference = "Stop"
+          $url = "https://setup.rbxcdn.com/RobloxStudioInstaller.exe"
+          $file = "$env:TEMP\RobloxStudioInstaller.exe"
 
-          $installer = "$env:TEMP\RobloxStudioInstaller.exe"
+          Invoke-WebRequest $url -OutFile $file
 
-          Invoke-WebRequest `
-            -Uri "https://setup.rbxcdn.com/RobloxStudioInstaller.exe" `
-            -OutFile $installer
+          $desktop = "C:\Users\Public\Desktop"
+          Copy-Item $file "$desktop\RobloxStudioInstaller.exe" -Force
 
-          if (!(Test-Path $installer)) {
-            throw "Roblox Studio download failed."
-          }
+          Write-Host "Roblox Studio installer downloaded."
 
-          Start-Process -FilePath $installer -Wait
-
-          Write-Host "Roblox Studio installer launched."
-
-      - name: Install Bloxstrap Successor
+      - name: Download StarDesk
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
 
-          $headers = @{
-            "User-Agent" = "Kemet-Roblox-Dev"
-          }
+          $desktop = "C:\Users\Public\Desktop"
+          New-Item -ItemType Directory -Force $desktop | Out-Null
 
-          $release = Invoke-RestMethod `
-            -Uri "https://api.github.com/repos/selvoxel/corestrap/releases/latest" `
-            -Headers $headers
+          $page = Invoke-WebRequest `
+            -Uri "https://www.stardesk.net/download" `
+            -UseBasicParsing
 
-          $asset = $release.assets |
-            Where-Object { $_.name -match '\.exe$' } |
-            Select-Object -First 1
-
-          if (!$asset) {
-            throw "Corestrap installer not found."
-          }
-
-          $installer = "$env:TEMP\CorestrapSetup.exe"
-
-          Invoke-WebRequest `
-            -Uri $asset.browser_download_url `
-            -OutFile $installer
-
-          if (!(Test-Path $installer)) {
-            throw "Corestrap download failed."
-          }
-
-          Start-Process -FilePath $installer -Wait
-
-          Write-Host "Corestrap installer launched."
-
-      - name: Create Desktop Shortcuts
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Continue"
-
-          $desktop = "C:\Users\$env:RDP_USER\Desktop"
-
-          New-Item -ItemType Directory -Force -Path $desktop | Out-Null
-
-          $shell = New-Object -ComObject WScript.Shell
-
-          $apps = @(
-            @{
-              Name = "Roblox Studio"
-              Path = "$env:LOCALAPPDATA\Roblox\Versions"
-            },
-            @{
-              Name = "Roblox"
-              Path = "$env:LOCALAPPDATA\Roblox\Versions"
-            }
+          $links = [regex]::Matches(
+            $page.Content,
+            '(?i)https?://[^"''\s<>]+'
           )
 
-          Write-Host "Desktop shortcuts setup checked."
+          $downloadUrl = $null
 
-      - name: Keep Windows Alive
+          foreach ($item in $links) {
+            $url = [System.Net.WebUtility]::HtmlDecode($item.Value)
+
+            if ($url -match '(?i)\.(exe|msi)(\?|$)' -and
+                $url -match '(?i)stardesk|gearup|adl\.guinfra') {
+              $downloadUrl = $url
+              break
+            }
+          }
+
+          if (!$downloadUrl) {
+            Write-Warning "Automatic installer link was not exposed. Open the official download page manually."
+            Start-Process "https://www.stardesk.net/download"
+          } else {
+            $file = "$desktop\StarDesk-Setup.exe"
+
+            Invoke-WebRequest -Uri $downloadUrl -OutFile $file
+
+            Write-Host "StarDesk installer downloaded."
+          }
+
+      - name: Create Desktop Instructions
         shell: pwsh
         run: |
-          Write-Host "Kemet Roblox Development PC"
+          $desktop = "C:\Users\Public\Desktop"
+
+          $instructions = @'
+          KEMET RP - ROBLOX PC
+
+          1. Install StarDesk.
+          2. Open StarDesk.
+          3. Sign in with your account.
+          4. Install Roblox.
+          5. Install Roblox Studio.
+
+          Open StarDesk on Android.
+          Sign in using the SAME account.
+          Select this Windows computer.
+
+          Device ID is generated by StarDesk itself.
+          '@
+
+          Set-Content "$desktop\Kemet-Setup.txt" $instructions
+
+      - name: Keep PC Running
+        shell: pwsh
+        run: |
+          Write-Host "KEMET ROBLOX PC"
           Write-Host "Tailscale IP: $env:TS_IP"
           Write-Host "RDP User: $env:RDP_USER"
+          Write-Host "StarDesk installer is on Public Desktop."
 
           for ($i = 0; $i -lt 325; $i++) {
             Start-Sleep -Seconds 60
